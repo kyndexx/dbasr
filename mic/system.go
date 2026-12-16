@@ -45,6 +45,9 @@ const (
 	eMultimedia         = 1
 	clsCtxAll           = 23
 	eInvalidArg         = 0x80070057
+	ePointer            = 0x80004003
+	eNoInterface        = 0x80004002
+	eUnexpected         = 0x8000FFFF
 
 	audclntShareModeShared         = 0
 	audclntStreamFlagsLoopback     = 0x00020000
@@ -89,6 +92,28 @@ func formatHRESULT(hr uintptr) string {
 		return "0x88890008 (AUDCLNT_E_UNSUPPORTED_FORMAT)"
 	case 0x8889000A:
 		return "0x8889000A (AUDCLNT_E_DEVICE_IN_USE)"
+	case 0x8889000F:
+		return "0x8889000F (AUDCLNT_E_ENDPOINT_CREATE_FAILED)"
+	case 0x88890010:
+		return "0x88890010 (AUDCLNT_E_SERVICE_NOT_RUNNING)"
+	case 0x88890026:
+		return "0x88890026 (AUDCLNT_E_RESOURCES_INVALIDATED)"
+	case 0x8000000E:
+		return "0x8000000E (E_ILLEGAL_METHOD_CALL)"
+	case 0x80004001:
+		return "0x80004001 (E_NOTIMPL)"
+	case 0x80004002:
+		return "0x80004002 (E_NOINTERFACE)"
+	case 0x80004003:
+		return "0x80004003 (E_POINTER)"
+	case 0x800401F0:
+		return "0x800401F0 (CO_E_NOTINITIALIZED)"
+	case 0x80070005:
+		return "0x80070005 (E_ACCESSDENIED)"
+	case 0x80070032:
+		return "0x80070032 (ERROR_NOT_SUPPORTED)"
+	case 0x8007007F:
+		return "0x8007007F (ERROR_PROC_NOT_FOUND)"
 	case eInvalidArg:
 		return "0x80070057 (E_INVALIDARG)"
 	default:

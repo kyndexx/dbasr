@@ -13,16 +13,39 @@ import (
 )
 
 const (
-	valueInputDeviceID         = "InputDeviceID"
-	valueSubtitleAudioSource   = "SubtitleAudioSource"
-	valueSubtitleAudioDeviceID = "SubtitleAudioDeviceID"
-	regDWORD                   = 4
+	valueInputDeviceID             = "InputDeviceID"
+	valueSubtitleAudioSource       = "SubtitleAudioSource"
+	valueSubtitleAudioDeviceID     = "SubtitleAudioDeviceID"
+	valueSubtitleAudioProcessPath  = "SubtitleAudioProcessPath"
+	valueSubtitleAudioProcessPID   = "SubtitleAudioProcessPID"
+	valueSubtitleAudioProcessStart = "SubtitleAudioProcessStart"
+	regDWORD                       = 4
+	regQWORD                       = 11
 
 	// AudioSourceSystem 表示采集系统播放声音（WASAPI Loopback）。
 	AudioSourceSystem = "system"
 	// AudioSourceMic 表示采集指定麦克风输入设备（waveIn）。
 	AudioSourceMic = "mic"
+	// AudioSourceProcess 表示采集指定进程树播放的声音（Windows Process Loopback）。
+	AudioSourceProcess = "process"
 )
+
+// SubtitleAudioConfig 保存实时字幕的音频输入源配置。
+// Source 为 system/mic/process；仅 mic 使用 DeviceID，仅 process 使用 Process* 字段。
+type SubtitleAudioConfig struct {
+	Source           string
+	DeviceID         uint32
+	ProcessPath      string
+	ProcessPID       uint32
+	ProcessStartTime uint64
+}
+
+func defaultSubtitleAudioConfig() SubtitleAudioConfig {
+	return SubtitleAudioConfig{
+		Source:   AudioSourceSystem,
+		DeviceID: mic.DefaultDeviceID,
+	}
+}
 
 func parseInputDeviceIDString(raw string) (uint32, error) {
 	s := strings.TrimSpace(raw)
@@ -316,11 +339,105 @@ func normalizeAudioSource(source string) string {
 	switch strings.TrimSpace(source) {
 	case AudioSourceMic:
 		return AudioSourceMic
+	case AudioSourceProcess:
+		return AudioSourceProcess
 	case AudioSourceSystem:
 		return AudioSourceSystem
 	default:
 		return AudioSourceSystem
 	}
+}
+
+func normalizeSubtitleAudioConfig(cfg SubtitleAudioConfig) SubtitleAudioConfig {
+	out := SubtitleAudioConfig{
+		Source:   normalizeAudioSource(cfg.Source),
+		DeviceID: mic.DefaultDeviceID,
+	}
+	switch out.Source {
+	case AudioSourceMic:
+		out.DeviceID = cfg.DeviceID
+		if out.DeviceID == 0 {
+			out.DeviceID = mic.DefaultDeviceID
+		}
+	case AudioSourceProcess:
+		path := strings.TrimSpace(cfg.ProcessPath)
+		if path == "" {
+			return defaultSubtitleAudioConfig()
+		}
+		out.ProcessPath = path
+		out.ProcessPID = cfg.ProcessPID
+		out.ProcessStartTime = cfg.ProcessStartTime
+	}
+	return out
+}
+
+func queryQWORDTolerant(hKey uintptr, name string) (uint64, bool, error) {
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, false, fmt.Errorf("store: encode value name %q: %w", name, err)
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		var typ uint32
+		var size uint32
+		r, _, _ := procRegQueryValueExW.Call(
+			hKey,
+			uintptr(unsafe.Pointer(namePtr)),
+			0,
+			uintptr(unsafe.Pointer(&typ)),
+			0,
+			uintptr(unsafe.Pointer(&size)),
+		)
+		if isNotFound(r) {
+			return 0, false, nil
+		}
+		if r != errorSuccess {
+			return 0, false, fmt.Errorf("store: query registry value %q: %w", name, syscall.Errno(r))
+		}
+		if typ != regQWORD || size < 8 || size > maxValueBytes {
+			return 0, false, nil
+		}
+		buf := make([]byte, size)
+		cbData := size
+		r, _, _ = procRegQueryValueExW.Call(
+			hKey,
+			uintptr(unsafe.Pointer(namePtr)),
+			0,
+			uintptr(unsafe.Pointer(&typ)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&cbData)),
+		)
+		if r == errorMoreData {
+			continue
+		}
+		if r != errorSuccess {
+			return 0, false, fmt.Errorf("store: read registry value %q: %w", name, syscall.Errno(r))
+		}
+		if typ != regQWORD || cbData < 8 {
+			return 0, false, nil
+		}
+		return binary.LittleEndian.Uint64(buf[:8]), true, nil
+	}
+	return 0, false, fmt.Errorf("store: registry value %q changed while being read", name)
+}
+
+func setQWORD(hKey uintptr, name string, value uint64) error {
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return fmt.Errorf("store: encode value name %q: %w", name, err)
+	}
+	v := value
+	r, _, _ := procRegSetValueExW.Call(
+		hKey,
+		uintptr(unsafe.Pointer(namePtr)),
+		0,
+		uintptr(regQWORD),
+		uintptr(unsafe.Pointer(&v)),
+		uintptr(8),
+	)
+	if r != errorSuccess {
+		return fmt.Errorf("store: set registry value %q: %w", name, syscall.Errno(r))
+	}
+	return nil
 }
 
 func setDWORD(hKey uintptr, name string, value uint32) error {
@@ -355,71 +472,145 @@ func deleteRegistryValue(hKey uintptr, name string) error {
 	return fmt.Errorf("store: delete registry value %q: %w", name, syscall.Errno(r))
 }
 
-// LoadSubtitleAudioSource 读取实时字幕的音频输入源配置。
-// 默认/缺失/非法 source 均返回 ("system", mic.DefaultDeviceID, nil)；
-// 仅当 source 为 "mic" 时读取 SubtitleAudioDeviceID（缺失返回 mic.DefaultDeviceID）。
-// 全程只读，不创建注册表键，不写文件。
-func LoadSubtitleAudioSource() (source string, deviceID uint32, err error) {
+// LoadSubtitleAudioConfig 读取实时字幕的音频输入源完整配置（system/mic/process）。
+// 默认/缺失/非法 source、process 缺少路径均归一为 system；全程只读，
+// 不创建注册表键，不写文件。
+func LoadSubtitleAudioConfig() (SubtitleAudioConfig, error) {
+	cfg := defaultSubtitleAudioConfig()
 	hKey, ok, err := openKey(true)
 	if err != nil {
-		return AudioSourceSystem, mic.DefaultDeviceID, err
+		return cfg, err
 	}
 	if !ok {
-		return AudioSourceSystem, mic.DefaultDeviceID, nil
+		return cfg, nil
 	}
 	defer procRegCloseKey.Call(hKey)
 
 	raw, present, err := queryStringTolerant(hKey, valueSubtitleAudioSource)
 	if err != nil {
-		return AudioSourceSystem, mic.DefaultDeviceID, err
+		return cfg, err
 	}
 	if !present {
-		return AudioSourceSystem, mic.DefaultDeviceID, nil
+		return cfg, nil
 	}
 	switch strings.TrimSpace(raw) {
 	case AudioSourceMic:
-		source = AudioSourceMic
+		cfg.Source = AudioSourceMic
 	case AudioSourceSystem:
-		source = AudioSourceSystem
+		return cfg, nil
+	case AudioSourceProcess:
+		path, presentPath, err := queryStringTolerant(hKey, valueSubtitleAudioProcessPath)
+		if err != nil {
+			return defaultSubtitleAudioConfig(), err
+		}
+		path = strings.TrimSpace(path)
+		if !presentPath || path == "" {
+			return defaultSubtitleAudioConfig(), nil
+		}
+		cfg.Source = AudioSourceProcess
+		cfg.ProcessPath = path
+		if pid, presentPID, err := queryDWORDTolerant(hKey, valueSubtitleAudioProcessPID); err != nil {
+			return defaultSubtitleAudioConfig(), err
+		} else if presentPID {
+			cfg.ProcessPID = pid
+		}
+		if start, presentStart, err := queryQWORDTolerant(hKey, valueSubtitleAudioProcessStart); err != nil {
+			return defaultSubtitleAudioConfig(), err
+		} else if presentStart {
+			cfg.ProcessStartTime = start
+		}
+		return cfg, nil
 	default:
-		return AudioSourceSystem, mic.DefaultDeviceID, nil
-	}
-	if source != AudioSourceMic {
-		return source, mic.DefaultDeviceID, nil
+		return cfg, nil
 	}
 
 	id, presentID, err := queryDWORDTolerant(hKey, valueSubtitleAudioDeviceID)
 	if err != nil {
-		return AudioSourceMic, mic.DefaultDeviceID, err
+		return SubtitleAudioConfig{Source: AudioSourceMic, DeviceID: mic.DefaultDeviceID}, err
 	}
-	if !presentID {
-		return AudioSourceMic, mic.DefaultDeviceID, nil
+	if presentID {
+		cfg.DeviceID = id
 	}
-	return AudioSourceMic, id, nil
+	return cfg, nil
 }
 
-// SaveSubtitleAudioSource 保存实时字幕的音频输入源配置。
-// 合法 source 为 system/mic，非法值归一为 system。
-// SubtitleAudioSource 以 REG_SZ 写入；仅 mic 时写入 SubtitleAudioDeviceID（REG_DWORD，
-// 若 deviceID 为 mic.DefaultDeviceID 则删除该值）。不写任何文件。
-func SaveSubtitleAudioSource(source string, deviceID uint32) error {
-	source = normalizeAudioSource(source)
+// SaveSubtitleAudioConfig 保存实时字幕音频输入源配置并清理其他模式遗留值。
+// 不写任何文件。
+func SaveSubtitleAudioConfig(cfg SubtitleAudioConfig) error {
+	cfg = normalizeSubtitleAudioConfig(cfg)
 	hKey, err := createKey()
 	if err != nil {
 		return err
 	}
 	defer procRegCloseKey.Call(hKey)
 
-	if err := setString(hKey, valueSubtitleAudioSource, source); err != nil {
+	if err := setString(hKey, valueSubtitleAudioSource, cfg.Source); err != nil {
 		return err
 	}
-	if source != AudioSourceMic {
-		return nil
+	switch cfg.Source {
+	case AudioSourceMic:
+		if err := deleteRegistryValue(hKey, valueSubtitleAudioProcessPath); err != nil {
+			return err
+		}
+		if err := deleteRegistryValue(hKey, valueSubtitleAudioProcessPID); err != nil {
+			return err
+		}
+		if err := deleteRegistryValue(hKey, valueSubtitleAudioProcessStart); err != nil {
+			return err
+		}
+		if cfg.DeviceID == mic.DefaultDeviceID {
+			return deleteRegistryValue(hKey, valueSubtitleAudioDeviceID)
+		}
+		return setDWORD(hKey, valueSubtitleAudioDeviceID, cfg.DeviceID)
+	case AudioSourceProcess:
+		if err := deleteRegistryValue(hKey, valueSubtitleAudioDeviceID); err != nil {
+			return err
+		}
+		if err := setString(hKey, valueSubtitleAudioProcessPath, cfg.ProcessPath); err != nil {
+			return err
+		}
+		if cfg.ProcessPID == 0 {
+			if err := deleteRegistryValue(hKey, valueSubtitleAudioProcessPID); err != nil {
+				return err
+			}
+		} else if err := setDWORD(hKey, valueSubtitleAudioProcessPID, cfg.ProcessPID); err != nil {
+			return err
+		}
+		if cfg.ProcessStartTime == 0 {
+			return deleteRegistryValue(hKey, valueSubtitleAudioProcessStart)
+		}
+		return setQWORD(hKey, valueSubtitleAudioProcessStart, cfg.ProcessStartTime)
+	default:
+		if err := deleteRegistryValue(hKey, valueSubtitleAudioDeviceID); err != nil {
+			return err
+		}
+		if err := deleteRegistryValue(hKey, valueSubtitleAudioProcessPath); err != nil {
+			return err
+		}
+		if err := deleteRegistryValue(hKey, valueSubtitleAudioProcessPID); err != nil {
+			return err
+		}
+		return deleteRegistryValue(hKey, valueSubtitleAudioProcessStart)
 	}
-	if deviceID == mic.DefaultDeviceID {
-		return deleteRegistryValue(hKey, valueSubtitleAudioDeviceID)
+}
+
+// LoadSubtitleAudioSource 兼容旧调用：读取 source 与 deviceID。
+// 对 mic 返回设备 ID；对 system/process 返回 mic.DefaultDeviceID。新代码应使用 LoadSubtitleAudioConfig。
+func LoadSubtitleAudioSource() (source string, deviceID uint32, err error) {
+	cfg, err := LoadSubtitleAudioConfig()
+	if err != nil {
+		return AudioSourceSystem, mic.DefaultDeviceID, err
 	}
-	return setDWORD(hKey, valueSubtitleAudioDeviceID, deviceID)
+	return cfg.Source, cfg.DeviceID, nil
+}
+
+// SaveSubtitleAudioSource 兼容旧调用：只支持 system/mic，非法 source 归一为 system。
+func SaveSubtitleAudioSource(source string, deviceID uint32) error {
+	cfg := SubtitleAudioConfig{
+		Source:   normalizeAudioSource(source),
+		DeviceID: deviceID,
+	}
+	return SaveSubtitleAudioConfig(cfg)
 }
 
 func deleteInputDeviceID() error {

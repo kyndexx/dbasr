@@ -286,3 +286,144 @@ func TestSubtitleAudioSourceInvalidAndMissingDevice(t *testing.T) {
 		t.Fatalf("LoadSubtitleAudioSource() mic bad device = (%q, %d, %v)", source, deviceID, err)
 	}
 }
+
+func TestSubtitleAudioConfigDefaultsReadOnly(t *testing.T) {
+	withTestRegistry(t)
+	t.Chdir(t.TempDir())
+
+	cfg, err := LoadSubtitleAudioConfig()
+	want := SubtitleAudioConfig{Source: AudioSourceSystem, DeviceID: mic.DefaultDeviceID}
+	if err != nil || cfg != want {
+		t.Fatalf("LoadSubtitleAudioConfig() = (%+v, %v), want (%+v, nil)", cfg, err, want)
+	}
+	if registryKeyExists(t, registrySubKey) {
+		t.Fatalf("read-only LoadSubtitleAudioConfig must not create registry key %s", registrySubKey)
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("unexpected files created: %v", entries)
+	}
+}
+
+func TestSubtitleAudioProcessConfigRoundTripAndCleanup(t *testing.T) {
+	withTestRegistry(t)
+	t.Chdir(t.TempDir())
+
+	processCfg := SubtitleAudioConfig{
+		Source:           AudioSourceProcess,
+		DeviceID:         mic.DefaultDeviceID,
+		ProcessPath:      `C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		ProcessPID:       45532,
+		ProcessStartTime: 133000000000000000,
+	}
+	if err := SaveSubtitleAudioConfig(processCfg); err != nil {
+		t.Fatalf("SaveSubtitleAudioConfig(process): %v", err)
+	}
+	got, err := LoadSubtitleAudioConfig()
+	if err != nil || got != processCfg {
+		t.Fatalf("LoadSubtitleAudioConfig(process) = (%+v, %v), want (%+v, nil)", got, err, processCfg)
+	}
+	if !registryValueExists(t, registrySubKey, valueSubtitleAudioProcessPath) ||
+		!registryValueExists(t, registrySubKey, valueSubtitleAudioProcessPID) ||
+		!registryValueExists(t, registrySubKey, valueSubtitleAudioProcessStart) {
+		t.Fatal("process config values should be written")
+	}
+	if registryValueExists(t, registrySubKey, valueSubtitleAudioDeviceID) {
+		t.Fatal("process config should clear SubtitleAudioDeviceID")
+	}
+	for value, wantType := range map[string]string{
+		valueSubtitleAudioSource:       "REG_SZ",
+		valueSubtitleAudioProcessPath:  "REG_SZ",
+		valueSubtitleAudioProcessPID:   "REG_DWORD",
+		valueSubtitleAudioProcessStart: "REG_QWORD",
+	} {
+		out, err := exec.Command("reg", "query", `HKCU\`+registrySubKey, "/v", value).CombinedOutput()
+		if err != nil || !strings.Contains(string(out), wantType) {
+			t.Fatalf("registry value %s type = %s, want %s (err=%v): %s", value, strings.TrimSpace(string(out)), wantType, err, out)
+		}
+	}
+	source, deviceID, err := LoadSubtitleAudioSource()
+	if err != nil || source != AudioSourceProcess || deviceID != mic.DefaultDeviceID {
+		t.Fatalf("LoadSubtitleAudioSource(process) = (%q, %d, %v)", source, deviceID, err)
+	}
+
+	// 切到 mic：写入设备值并清理 process 遗留值。
+	if err := SaveSubtitleAudioConfig(SubtitleAudioConfig{Source: AudioSourceMic, DeviceID: 7}); err != nil {
+		t.Fatalf("SaveSubtitleAudioConfig(mic): %v", err)
+	}
+	got, err = LoadSubtitleAudioConfig()
+	if err != nil || got.Source != AudioSourceMic || got.DeviceID != 7 || got.ProcessPath != "" || got.ProcessPID != 0 || got.ProcessStartTime != 0 {
+		t.Fatalf("LoadSubtitleAudioConfig(mic) = (%+v, %v)", got, err)
+	}
+	if registryValueExists(t, registrySubKey, valueSubtitleAudioProcessPath) ||
+		registryValueExists(t, registrySubKey, valueSubtitleAudioProcessPID) ||
+		registryValueExists(t, registrySubKey, valueSubtitleAudioProcessStart) {
+		t.Fatal("mic config should clear process values")
+	}
+
+	// 切到 system：清理 mic 与 process 值。
+	if err := SaveSubtitleAudioConfig(SubtitleAudioConfig{Source: AudioSourceSystem}); err != nil {
+		t.Fatalf("SaveSubtitleAudioConfig(system): %v", err)
+	}
+	got, err = LoadSubtitleAudioConfig()
+	wantSystem := SubtitleAudioConfig{Source: AudioSourceSystem, DeviceID: mic.DefaultDeviceID}
+	if err != nil || got != wantSystem {
+		t.Fatalf("LoadSubtitleAudioConfig(system) = (%+v, %v)", got, err)
+	}
+	if registryValueExists(t, registrySubKey, valueSubtitleAudioDeviceID) ||
+		registryValueExists(t, registrySubKey, valueSubtitleAudioProcessPath) {
+		t.Fatal("system config should clear device and process values")
+	}
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("unexpected files created: %v", entries)
+	}
+}
+
+func TestSubtitleAudioProcessInvalidFallback(t *testing.T) {
+	withTestRegistry(t)
+
+	// Save process without path normalizes to system and clears process values.
+	if err := SaveSubtitleAudioConfig(SubtitleAudioConfig{Source: AudioSourceProcess, ProcessPath: "   ", ProcessPID: 1}); err != nil {
+		t.Fatalf("SaveSubtitleAudioConfig(empty path): %v", err)
+	}
+	got, err := LoadSubtitleAudioConfig()
+	if err != nil || got.Source != AudioSourceSystem || got.ProcessPath != "" {
+		t.Fatalf("empty path config = (%+v, %v), want system", got, err)
+	}
+	if registryValueExists(t, registrySubKey, valueSubtitleAudioProcessPath) ||
+		registryValueExists(t, registrySubKey, valueSubtitleAudioProcessPID) {
+		t.Fatal("empty process path should not leave process values")
+	}
+
+	// Registry manually set to process without path -> system.
+	setTestRegistryString(t, registrySubKey, valueSubtitleAudioSource, AudioSourceProcess)
+	got, err = LoadSubtitleAudioConfig()
+	if err != nil || got.Source != AudioSourceSystem || got.ProcessPath != "" {
+		t.Fatalf("process source missing path = (%+v, %v), want system", got, err)
+	}
+	if registryValueExists(t, registrySubKey, valueSubtitleAudioProcessPath) {
+		t.Fatal("read-only load must not create process path")
+	}
+
+	// Wrong PID/QWORD types are tolerated as zero hints but keep path.
+	setTestRegistryString(t, registrySubKey, valueSubtitleAudioProcessPath, `C:\Apps\player.exe`)
+	setTestRegistryString(t, registrySubKey, valueSubtitleAudioProcessPID, "not-a-dword")
+	setTestRegistryString(t, registrySubKey, valueSubtitleAudioProcessStart, "not-a-qword")
+	got, err = LoadSubtitleAudioConfig()
+	want := SubtitleAudioConfig{
+		Source:      AudioSourceProcess,
+		DeviceID:    mic.DefaultDeviceID,
+		ProcessPath: `C:\Apps\player.exe`,
+	}
+	if err != nil || got != want {
+		t.Fatalf("process config bad hints = (%+v, %v), want (%+v, nil)", got, err, want)
+	}
+}

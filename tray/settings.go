@@ -36,6 +36,8 @@ const (
 	settingsHitTranslateToChinese
 	settingsHitDictMicRow
 	settingsHitSubAudioRow
+	settingsHitSubAudioSwitch
+	settingsHitSubAudioRefresh
 	settingsHitBack
 )
 
@@ -360,6 +362,7 @@ type settingsState struct {
 	audioDevicesErr  error
 	subStatus        string
 	subStatusLevel   int
+	subAudio         subtitleAudioState
 }
 
 func settingsScale(dpi int, v int32) int32 {
@@ -758,6 +761,7 @@ func (s *settingsState) cleanup() {
 	s.audioDevicesErr = nil
 	s.subStatus = ""
 	s.subStatusLevel = settingsStatusNeutral
+	s.subAudio = subtitleAudioState{}
 }
 
 func settingsRoundRect(hdc uintptr, r settingsRECT, radius int32, brush, pen uintptr) {
@@ -1311,6 +1315,14 @@ func (s *settingsState) handleButton(id int) {
 		s.openAudioPage(settingsPageDictMic)
 	case settingsHitSubAudioRow:
 		s.openAudioPage(settingsPageSubtitleAudio)
+	case settingsHitSubAudioSwitch:
+		if s.page == settingsPageSubtitleAudio {
+			s.toggleSubtitleProcess()
+		}
+	case settingsHitSubAudioRefresh:
+		if s.page == settingsPageSubtitleAudio {
+			s.refreshSubtitlePrograms()
+		}
 	case settingsHitBack:
 		if s.page != settingsPageMain {
 			s.returnToMainPage("", settingsStatusNeutral)

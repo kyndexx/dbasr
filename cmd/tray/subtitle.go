@@ -20,12 +20,16 @@ import (
 )
 
 const (
-	subtitleStatusListening      = "实时字幕 · 聆听中"
-	subtitleStatusReconnecting   = "网络波动，正在重连…"
-	subtitleStatusStopped        = "已停止"
-	subtitleStatusMicError       = "麦克风异常"
-	subtitleStatusInitError      = "初始化失败"
-	subtitleStatusSystemFallback = "系统无声音，已切麦克风"
+	subtitleStatusListening          = "实时字幕 · 聆听中"
+	subtitleStatusReconnecting       = "网络波动，正在重连…"
+	subtitleStatusStopped            = "已停止"
+	subtitleStatusMicError           = "麦克风异常"
+	subtitleStatusInitError          = "初始化失败"
+	subtitleStatusSystemFallback     = "系统无声音，已切麦克风"
+	subtitleStatusProcessNotFound    = "目标程序未运行，已切系统声音"
+	subtitleStatusProcessExited      = "目标程序已退出，已切系统声音"
+	subtitleStatusProcessFailure     = "指定程序采集失败，已切系统声音"
+	subtitleStatusProcessUnsupported = "系统不支持按程序采集，已切系统声音"
 
 	// 悬浮窗正文只渲染最近一小段（最多 10 行字幕 + 换行/滚动缓冲），
 	// 完整文本另行同步给托盘“复制全部字幕”。
@@ -38,6 +42,19 @@ const (
 	subtitleFinishTimeout       = 3000 * time.Millisecond
 	subtitleSendStallTimeout    = 6 * time.Second
 	subtitleStableConnDuration  = 5 * time.Second
+
+	// 长连续句（无句末停顿/长时间只有流式临时尾部）主动切块阈值：
+	// 距上个优化/提交达到 soft 且出现短停顿（或纯静音 flush）即可切；
+	// 达到 hard 则不再等待停顿强制切，保证 60s+ 连续语音也能渐进翻译。
+	subtitleStreamChunkSoftDuration = 5 * time.Second
+	subtitleStreamChunkHardDuration = 8 * time.Second
+	subtitleStreamChunkSoftRunes    = 80
+	subtitleStreamChunkHardRunes    = 180
+	subtitleStreamChunkPauseHold    = 250 * time.Millisecond
+
+	// 显示层软换行上限（仅影响悬浮窗/复制排版，不改变源文本与翻译输入）。
+	subtitleDisplayWrapLatinRunes = 72
+	subtitleDisplayWrapCJKRunes   = 36
 )
 
 // subtitleRetryBackoff 返回字幕模式第 attempt 次重连前的等待时间：
@@ -578,18 +595,62 @@ func evaluateSubtitleRotation(in subtitleRotationInput, p subtitleRotationPolicy
 	return subtitleRotationDecision{}
 }
 
+// subtitleStreamChunkPolicy 定义只有流式临时尾部增长、没有服务端优化结果时的
+// 主动切块策略。稳定段文本仍由旧 rotation policy 优先处理。
+type subtitleStreamChunkPolicy struct {
+	SoftDuration time.Duration
+	HardDuration time.Duration
+	SoftRunes    int
+	HardRunes    int
+}
+
+var defaultSubtitleStreamChunkPolicy = subtitleStreamChunkPolicy{
+	SoftDuration: subtitleStreamChunkSoftDuration,
+	HardDuration: subtitleStreamChunkHardDuration,
+	SoftRunes:    subtitleStreamChunkSoftRunes,
+	HardRunes:    subtitleStreamChunkHardRunes,
+}
+
+type subtitleStreamChunkInput struct {
+	HasProvisional bool
+	ProvisionalAge time.Duration
+	PendingRunes   int
+	SoftPauseHeld  bool
+}
+
+// evaluateSubtitleStreamChunk 判断当前是否应主动轮换以拿到服务端优化终稿：
+//   - hard：存在 provisional 且达到硬时间/硬字符阈值（保证 60s+ 连续语音也有进展）；
+//   - soft：存在 provisional 且达到软阈值，并检测到 250ms 短停顿（切点更干净）。
+//
+// 硬阈值优先于软停顿；没有 provisional 一律不切。
+func evaluateSubtitleStreamChunk(in subtitleStreamChunkInput, p subtitleStreamChunkPolicy) subtitleRotationDecision {
+	if !in.HasProvisional {
+		return subtitleRotationDecision{}
+	}
+	if in.ProvisionalAge >= p.HardDuration || in.PendingRunes >= p.HardRunes {
+		return subtitleRotationDecision{Rotate: true, Reason: "stream-chunk-hard"}
+	}
+	if (in.ProvisionalAge >= p.SoftDuration || in.PendingRunes >= p.SoftRunes) && in.SoftPauseHeld {
+		return subtitleRotationDecision{Rotate: true, Reason: "stream-chunk-pause"}
+	}
+	return subtitleRotationDecision{}
+}
+
 const (
 	subtitleSilenceEnterLevel = 0.02
 	subtitleSilenceExitLevel  = 0.06
 	subtitleSilenceHold       = 650 * time.Millisecond
+	subtitleSilenceSoftHold   = subtitleStreamChunkPauseHold
 )
 
 // silenceTracker 用 pcmLevel 做滞回判断：低于 enter 进入静音，
-// 高于 exit 才退出静音；连续静音达到 hold 才算稳定静音点。
+// 高于 exit 才退出静音；连续静音达到 650ms 算旧版稳定静音点，达到 250ms
+// 算流式切块用的短停顿。退出静音或整体重置时两者一起清零。
 type silenceTracker struct {
 	inSilence bool
 	since     time.Time
 	held      bool
+	softHeld  bool
 }
 
 func (s *silenceTracker) update(level float64, now time.Time) {
@@ -598,21 +659,144 @@ func (s *silenceTracker) update(level float64, now time.Time) {
 			s.inSilence = true
 			s.since = now
 			s.held = false
+			s.softHeld = false
 		}
 		return
 	}
 	if level >= subtitleSilenceExitLevel {
 		s.inSilence = false
 		s.held = false
+		s.softHeld = false
 		return
 	}
-	if !s.held && now.Sub(s.since) >= subtitleSilenceHold {
+	elapsed := now.Sub(s.since)
+	if !s.softHeld && elapsed >= subtitleSilenceSoftHold {
+		s.softHeld = true
+	}
+	if !s.held && elapsed >= subtitleSilenceHold {
 		s.held = true
 	}
 }
 
 func (s *silenceTracker) heldNow() bool {
 	return s.inSilence && s.held
+}
+
+func (s *silenceTracker) softHeldNow() bool {
+	return s.inSilence && s.softHeld
+}
+
+// subtitleSoftWrapPunct 判断显示软换行优先切分的标点。
+func subtitleSoftWrapPunct(r rune) bool {
+	switch r {
+	case ',', '，', '、', ';', '；', ':', '：', '—', '–', '…',
+		'.', '。', '!', '！', '?', '？':
+		return true
+	}
+	return false
+}
+
+// subtitleDisplayWrapLimit 根据行内 CJK 字符占比选择显示行宽上限：
+// 中文为主约 36 字，英文/其它约 72 字符。
+func subtitleDisplayWrapLimit(line string) int {
+	total, cjk := 0, 0
+	for _, r := range line {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		total++
+		if unicode.Is(unicode.Han, r) {
+			cjk++
+		}
+	}
+	if total > 0 && cjk*3 >= total {
+		return subtitleDisplayWrapCJKRunes
+	}
+	return subtitleDisplayWrapLatinRunes
+}
+
+// wrapSubtitleDisplayLine 把单行超长文本按显示上限软换行：
+// 优先在靠后的软标点后切分，其次在空格处切分，最后才按 rune 硬切。
+// 只可能省去换行边界处的单个空白字符，绝不删除/替换文字、数字或标点。
+func wrapSubtitleDisplayLine(line string) []string {
+	if line == "" {
+		return []string{""}
+	}
+	runes := []rune(line)
+	limit := subtitleDisplayWrapLimit(line)
+	if len(runes) <= limit {
+		return []string{line}
+	}
+	var out []string
+	start := 0
+	minPunctCut := limit / 3
+	if minPunctCut < 1 {
+		minPunctCut = 1
+	}
+	for start < len(runes) {
+		if len(runes)-start <= limit {
+			out = append(out, string(runes[start:]))
+			break
+		}
+		windowEnd := start + limit
+		emitEnd := -1
+		nextStart := -1
+
+		// 1) 靠后的软标点优先（避免每行开头很短的碎片）。
+		bestPunct := -1
+		for i := windowEnd - 1; i >= start; i-- {
+			if subtitleSoftWrapPunct(runes[i]) {
+				bestPunct = i
+				break
+			}
+		}
+		if bestPunct >= start && bestPunct+1-start >= minPunctCut {
+			emitEnd = bestPunct + 1
+			nextStart = emitEnd
+		} else {
+			// 2) 空格/词边界。
+			bestSpace := -1
+			for i := windowEnd - 1; i >= start; i-- {
+				if unicode.IsSpace(runes[i]) {
+					bestSpace = i
+					break
+				}
+			}
+			if bestSpace > start {
+				emitEnd = bestSpace
+				nextStart = bestSpace + 1
+			} else {
+				// 3) 硬切（rune 边界，UTF-8 安全）。
+				emitEnd = windowEnd
+				nextStart = windowEnd
+			}
+		}
+		if emitEnd <= start {
+			// 极端情况（行首就是可切字符）保证前进。
+			emitEnd = windowEnd
+			nextStart = windowEnd
+		}
+		// 标点切分/硬切后若紧跟单个空白，省去该空白避免下一行行首空格。
+		if nextStart < len(runes) && unicode.IsSpace(runes[nextStart]) && nextStart == emitEnd {
+			nextStart++
+		}
+		out = append(out, string(runes[start:emitEnd]))
+		start = nextStart
+	}
+	return out
+}
+
+// wrapSubtitleDisplayText 对显示文本逐行软换行（保留原换行语义）。
+func wrapSubtitleDisplayText(text string) string {
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		out = append(out, wrapSubtitleDisplayLine(line)...)
+	}
+	return strings.Join(out, "\n")
 }
 
 func subtitleReplayStart(boundary, oldest int64, replayFrames int) int64 {
@@ -727,13 +911,22 @@ type subtitleRun struct {
 	dropped       atomic.Uint64
 	captureFailed atomic.Bool
 
-	mu          sync.Mutex
-	text        subtitleTextBuffer
-	provisional string // 仅显示的流式临时尾部；绝不进入 r.text 或翻译缓存
-	silence     silenceTracker
-	stopping    bool
-	status      string
-	level       tray.OverlayLevel
+	mu               sync.Mutex
+	text             subtitleTextBuffer
+	provisional      string    // 仅显示的流式临时尾部；绝不进入 r.text 或翻译缓存
+	provisionalSince time.Time // 当前 provisional 从空变为非空的起点，供主动切块计时
+	silence          silenceTracker
+	stopping         bool
+	status           string
+	level            tray.OverlayLevel
+
+	// baseStatus/baseLevel 是当前会话真实状态；notice* 是短时警告（系统/程序回退），
+	// 显示时 notice 优先，到期后只恢复到最新的 base 状态，避免被轮换/重连吞掉或恢复出旧警告。
+	baseStatus  string
+	baseLevel   tray.OverlayLevel
+	noticeSeq   uint64
+	noticeText  string
+	noticeLevel tray.OverlayLevel
 
 	// displayMu 串行化悬浮窗/托盘字幕推送：ASR 更新与翻译异步回调
 	// 都从最新状态刷新显示，避免旧译文或旧文本覆盖新字幕。
@@ -759,6 +952,8 @@ func newSubtitleRun(eng *Engine) *subtitleRun {
 		done:          make(chan struct{}),
 		status:        subtitleStatusListening,
 		level:         tray.OverlayRecording,
+		baseStatus:    subtitleStatusListening,
+		baseLevel:     tray.OverlayRecording,
 	}
 }
 
@@ -833,6 +1028,11 @@ func (r *subtitleRun) requestStop(status string, level tray.OverlayLevel) {
 		r.stopAt.Store(time.Now().UnixNano())
 		r.mu.Lock()
 		r.stopping = true
+		r.noticeSeq++
+		r.noticeText = ""
+		r.noticeLevel = 0
+		r.baseStatus = status
+		r.baseLevel = level
 		r.status = status
 		r.level = level
 		// 停止时保留当前最优显示文本（已翻译部分 + 未翻译 fallback + 临时尾部）供复制/显示。
@@ -878,14 +1078,83 @@ func stopSubtitleUI(
 
 func (r *subtitleRun) setStatusIfNotStopping(status string, level tray.OverlayLevel) {
 	r.mu.Lock()
-	if r.stopping || (r.status == status && r.level == level) {
+	if r.stopping {
 		r.mu.Unlock()
 		return
 	}
-	r.status = status
-	r.level = level
+	r.baseStatus = status
+	r.baseLevel = level
+	effStatus, effLevel := status, level
+	if r.noticeText != "" {
+		effStatus, effLevel = r.noticeText, r.noticeLevel
+	}
+	if r.status == effStatus && r.level == effLevel {
+		r.mu.Unlock()
+		return
+	}
+	r.status = effStatus
+	r.level = effLevel
 	r.mu.Unlock()
-	r.eng.app.SetSubtitleStatus(status, level)
+	r.eng.app.SetSubtitleStatus(effStatus, effLevel)
+}
+
+var subtitleFallbackNoticeDuration = 2500 * time.Millisecond
+
+// notifyAudioFallback 显示短时警告（回退到系统声音/麦克风等），不改变 base 状态。
+// 轮换、重连或新的优化结果更新 base 时不会提前覆盖该警告；到期仅清除序号匹配的通知。
+func (r *subtitleRun) notifyAudioFallback(text string) {
+	if text == "" {
+		text = subtitleStatusSystemFallback
+	}
+	r.mu.Lock()
+	if r.stopping {
+		r.mu.Unlock()
+		return
+	}
+	r.noticeSeq++
+	seq := r.noticeSeq
+	r.noticeText = text
+	r.noticeLevel = tray.OverlayWarning
+	r.status = text
+	r.level = tray.OverlayWarning
+	r.mu.Unlock()
+	r.eng.app.SetSubtitleStatus(text, tray.OverlayWarning)
+
+	go func() {
+		d := subtitleFallbackNoticeDuration
+		if d <= 0 {
+			d = 2500 * time.Millisecond
+		}
+		if !sleepCtx(r.stopCtx, d) {
+			return
+		}
+		r.mu.Lock()
+		if r.stopping || r.noticeSeq != seq || r.noticeText == "" {
+			r.mu.Unlock()
+			return
+		}
+		r.noticeText = ""
+		r.noticeLevel = 0
+		restoreStatus, restoreLevel := r.baseStatus, r.baseLevel
+		if restoreStatus == "" {
+			restoreStatus = subtitleStatusListening
+			restoreLevel = tray.OverlayRecording
+		}
+		r.status = restoreStatus
+		r.level = restoreLevel
+		r.mu.Unlock()
+		r.eng.app.SetSubtitleStatus(restoreStatus, restoreLevel)
+	}()
+}
+
+func (r *subtitleRun) notifySystemAudioFallback() {
+	r.notifyAudioFallback(subtitleStatusSystemFallback)
+}
+
+func (r *subtitleRun) resetSilenceForSourceSwitch() {
+	r.mu.Lock()
+	r.silence = silenceTracker{}
+	r.mu.Unlock()
 }
 
 func (r *subtitleRun) pushDisplay(full string) {
@@ -894,7 +1163,8 @@ func (r *subtitleRun) pushDisplay(full string) {
 	app.SetSubtitleText(tailWindow(full, subtitleTailRunes))
 }
 
-// displayTextLocked 组合稳定行（已翻译优先）与仅显示的流式临时尾部。调用方需持有 r.mu。
+// displayTextLocked 组合稳定行（已翻译优先）与仅显示的流式临时尾部，并仅对显示副本做
+// 长句软换行（翻译输入/缓存键/源文本不受影响）。调用方需持有 r.mu。
 func (r *subtitleRun) displayTextLocked() string {
 	var stable string
 	if r.translator != nil {
@@ -903,13 +1173,16 @@ func (r *subtitleRun) displayTextLocked() string {
 		stable = formatSubtitleLines(r.text.full())
 	}
 	provisional := formatSubtitleLines(r.provisional)
-	if stable == "" {
-		return provisional
+	var display string
+	switch {
+	case stable == "":
+		display = provisional
+	case provisional == "":
+		display = stable
+	default:
+		display = stable + "\n" + provisional
 	}
-	if provisional == "" {
-		return stable
-	}
-	return stable + "\n" + provisional
+	return wrapSubtitleDisplayText(display)
 }
 
 // refreshDisplay 从最新源文本/译文缓存/临时尾部刷新悬浮窗与“复制全部字幕”。
@@ -923,12 +1196,19 @@ func (r *subtitleRun) refreshDisplay() {
 }
 
 // applyStreamingResult 仅更新临时显示尾部，不修改稳定源缓冲/翻译/gotFinal。
+// provisional 从空变非空时记录起始时间；非空持续更新保持起点；变空则清零。
 func (r *subtitleRun) applyStreamingResult(text string) {
 	r.mu.Lock()
 	provisional := provisionalTailFromStreaming(r.text.committed, r.text.segment, text)
 	if provisional == r.provisional {
 		r.mu.Unlock()
 		return
+	}
+	now := time.Now()
+	if provisional == "" {
+		r.provisionalSince = time.Time{}
+	} else if r.provisional == "" {
+		r.provisionalSince = now
 	}
 	r.provisional = provisional
 	r.mu.Unlock()
@@ -941,6 +1221,11 @@ func (r *subtitleRun) applyOptimizedSegmentResult(text, streamingTail string) {
 	r.mu.Lock()
 	full := r.text.setSegment(text)
 	r.provisional = strings.TrimSpace(streamingTail)
+	if r.provisional != "" {
+		r.provisionalSince = time.Now()
+	} else {
+		r.provisionalSince = time.Time{}
+	}
 	if r.translator != nil {
 		r.translator.UpdateOptimized(full)
 	}
@@ -954,6 +1239,7 @@ func (r *subtitleRun) applyOptimizedSegmentResult(text, streamingTail string) {
 func (r *subtitleRun) commitSegment(override string) string {
 	r.mu.Lock()
 	r.provisional = ""
+	r.provisionalSince = time.Time{}
 	full := r.text.commitSegment(override)
 	if r.translator != nil {
 		r.translator.UpdateOptimized(full)
@@ -966,6 +1252,7 @@ func (r *subtitleRun) commitSegment(override string) string {
 func (r *subtitleRun) clearProvisional() {
 	r.mu.Lock()
 	r.provisional = ""
+	r.provisionalSince = time.Time{}
 	r.mu.Unlock()
 }
 
@@ -1008,6 +1295,44 @@ func (r *subtitleRun) shouldRotate(now time.Time, sessionStart time.Time, gotFin
 		SilenceHeld:  silenceHeld,
 	}, defaultSubtitleRotationPolicy)
 	return decision.Rotate, decision.Reason
+}
+
+// shouldStreamChunk 判断是否因长时间只有流式临时尾部而主动切块：
+// pendingRunes = 当前稳定段 rune 数 + provisional rune 数；provisional 为空或
+// 尚未记录起点时不触发。
+func (r *subtitleRun) shouldStreamChunk(now time.Time) (bool, string) {
+	r.mu.Lock()
+	hasProvisional := r.provisional != ""
+	since := r.provisionalSince
+	pendingRunes := r.text.segmentRunes() + utf8.RuneCountInString(r.provisional)
+	softPauseHeld := r.silence.softHeldNow()
+	r.mu.Unlock()
+	if !hasProvisional || since.IsZero() {
+		return false, ""
+	}
+	age := now.Sub(since)
+	if age < 0 {
+		age = 0
+	}
+	decision := evaluateSubtitleStreamChunk(subtitleStreamChunkInput{
+		HasProvisional: hasProvisional,
+		ProvisionalAge: age,
+		PendingRunes:   pendingRunes,
+		SoftPauseHeld:  softPauseHeld,
+	}, defaultSubtitleStreamChunkPolicy)
+	return decision.Rotate, decision.Reason
+}
+
+// shouldRotateSession 统一会话轮换判定：停止/回放期间不切；旧 60/120s 轮换策略
+// 优先，其次才是流式临时尾部主动切块。
+func (r *subtitleRun) shouldRotateSession(now time.Time, cs *subtitleConnState) (bool, string) {
+	if cs.replaying || r.stopRequested() {
+		return false, ""
+	}
+	if rotate, reason := r.shouldRotate(now, cs.connectedSince, cs.gotFinal); rotate {
+		return true, reason
+	}
+	return r.shouldStreamChunk(now)
 }
 
 func (r *subtitleRun) run() {
@@ -1055,18 +1380,33 @@ func (r *subtitleRun) finalize() {
 }
 
 type subtitleFallbackNotifyKey struct{}
+type subtitleSourceSwitchKey struct{}
 
 var (
-	subtitleCaptureSystemFn = mic.CaptureSystemRecord
-	subtitleCaptureDeviceFn = mic.CaptureRecordDevice
+	subtitleCaptureSystemFn    = mic.CaptureSystemRecord
+	subtitleCaptureDeviceFn    = mic.CaptureRecordDevice
+	subtitleCaptureProcessFn   = mic.CaptureProcessRecord
+	subtitleResolveProcessFn   = mic.ResolveAudioProcess
+	subtitleWaitProcessExitFn  = mic.WaitProcessExit
+	subtitleProcessSupportedFn = mic.IsProcessLoopbackSupported
+	subtitleLoadAudioConfigFn  = store.LoadSubtitleAudioConfig
 )
 
-// captureSubtitleSource 根据字幕输入源选择系统声音（默认）或麦克风采集。
-// 系统声音采集失败且非 context 取消时，自动回退到默认麦克风继续采集。
-func captureSubtitleSource(ctx context.Context, source string, deviceID uint32, cb func([]byte) error) error {
-	if source == store.AudioSourceMic {
-		return subtitleCaptureDeviceFn(ctx, sampleRate, channels, frameDuration, deviceID, cb)
+func notifySubtitleFallback(ctx context.Context, text string) {
+	if notify, ok := ctx.Value(subtitleFallbackNotifyKey{}).(func(string)); ok && notify != nil {
+		notify(text)
 	}
+}
+
+func notifySubtitleSourceSwitch(ctx context.Context) {
+	if fn, ok := ctx.Value(subtitleSourceSwitchKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
+
+// captureSubtitleSystemWithMicFallback 采集系统声音；失败且非 context 取消时
+// 显示警告并回退到默认麦克风继续采集。
+func captureSubtitleSystemWithMicFallback(ctx context.Context, cb func([]byte) error) error {
 	err := subtitleCaptureSystemFn(ctx, sampleRate, channels, frameDuration, cb)
 	if err == nil {
 		return nil
@@ -1078,43 +1418,92 @@ func captureSubtitleSource(ctx context.Context, source string, deviceID uint32, 
 		return err
 	}
 	log.Printf("[SUB][AUDIO] system capture failed: %v, fallback mic", err)
-	if notify, ok := ctx.Value(subtitleFallbackNotifyKey{}).(func()); ok && notify != nil {
-		notify()
-	}
+	notifySubtitleFallback(ctx, subtitleStatusSystemFallback)
+	notifySubtitleSourceSwitch(ctx)
 	return subtitleCaptureDeviceFn(ctx, sampleRate, channels, frameDuration, mic.DefaultDeviceID, cb)
 }
 
-func (r *subtitleRun) notifySystemAudioFallback() {
-	r.mu.Lock()
-	if r.stopping {
-		r.mu.Unlock()
-		return
+// captureSubtitleProcessSource 采集保存的指定程序根进程树；启动前先校验支持与
+// 进程解析，失败回退系统声音（系统声音失败再走现有麦克风回退）。运行期间通过
+// WaitProcessExit 监控目标退出，退出后取消本次进程采集并无缝切换系统回环；
+// 这些都发生在同一采集 goroutine 内，不重启 encode/history，也不置 captureFailed。
+func captureSubtitleProcessSource(ctx context.Context, cfg store.SubtitleAudioConfig, cb func([]byte) error) error {
+	if !subtitleProcessSupportedFn() {
+		log.Printf("[SUB][AUDIO] process loopback unsupported, path=%q fallback=system reason=unsupported", cfg.ProcessPath)
+		notifySubtitleFallback(ctx, subtitleStatusProcessUnsupported)
+		notifySubtitleSourceSwitch(ctx)
+		return captureSubtitleSystemWithMicFallback(ctx, cb)
 	}
-	prevStatus, prevLevel := r.status, r.level
-	r.status = subtitleStatusSystemFallback
-	r.level = tray.OverlayWarning
-	r.mu.Unlock()
-	r.eng.app.SetSubtitleStatus(subtitleStatusSystemFallback, tray.OverlayWarning)
+	target, ok, err := subtitleResolveProcessFn(cfg.ProcessPath, cfg.ProcessPID, cfg.ProcessStartTime)
+	if err != nil {
+		log.Printf("[SUB][AUDIO] resolve target process failed path=%q pid=%d: %v", cfg.ProcessPath, cfg.ProcessPID, err)
+		ok = false
+	}
+	if !ok || target.RootPID == 0 {
+		log.Printf("[SUB][AUDIO] target process not found path=%q pid=%d, fallback=system reason=not-found", cfg.ProcessPath, cfg.ProcessPID)
+		notifySubtitleFallback(ctx, subtitleStatusProcessNotFound)
+		notifySubtitleSourceSwitch(ctx)
+		return captureSubtitleSystemWithMicFallback(ctx, cb)
+	}
+	log.Printf("[SUB][AUDIO] source=process path=%q resolvedPID=%d name=%q active=%v", cfg.ProcessPath, target.RootPID, target.Name, target.Active)
 
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var exited atomic.Bool
+	watcherDone := make(chan struct{})
 	go func() {
-		if !sleepCtx(r.stopCtx, 2500*time.Millisecond) {
+		defer close(watcherDone)
+		werr := subtitleWaitProcessExitFn(pctx, target.RootPID)
+		if errors.Is(werr, mic.ErrTargetProcessExited) {
+			exited.Store(true)
+			cancel()
 			return
 		}
-		r.mu.Lock()
-		if r.stopping || r.status != subtitleStatusSystemFallback {
-			r.mu.Unlock()
-			return
+		if werr != nil && pctx.Err() == nil {
+			log.Printf("[SUB][AUDIO] wait target process exit pid=%d failed: %v", target.RootPID, werr)
 		}
-		restoreStatus, restoreLevel := prevStatus, prevLevel
-		if restoreStatus == "" || restoreStatus == subtitleStatusSystemFallback {
-			restoreStatus = subtitleStatusListening
-			restoreLevel = tray.OverlayRecording
-		}
-		r.status = restoreStatus
-		r.level = restoreLevel
-		r.mu.Unlock()
-		r.eng.app.SetSubtitleStatus(restoreStatus, restoreLevel)
 	}()
+
+	capErr := subtitleCaptureProcessFn(pctx, target.RootPID, sampleRate, channels, frameDuration, cb)
+	cancel()
+	<-watcherDone
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if exited.Load() || errors.Is(capErr, mic.ErrTargetProcessExited) {
+		log.Printf("[SUB][AUDIO] target process exited pid=%d, fallback=system", target.RootPID)
+		notifySubtitleFallback(ctx, subtitleStatusProcessExited)
+		notifySubtitleSourceSwitch(ctx)
+		return captureSubtitleSystemWithMicFallback(ctx, cb)
+	}
+	if capErr == nil {
+		return nil
+	}
+	if errors.Is(capErr, context.Canceled) || errors.Is(capErr, context.DeadlineExceeded) {
+		return capErr
+	}
+	log.Printf("[SUB][AUDIO] process capture failed pid=%d: %v, fallback=system reason=capture-error", target.RootPID, capErr)
+	notifySubtitleFallback(ctx, subtitleStatusProcessFailure)
+	notifySubtitleSourceSwitch(ctx)
+	return captureSubtitleSystemWithMicFallback(ctx, cb)
+}
+
+// captureSubtitleSource 根据字幕输入源配置选择麦克风、指定程序或系统声音（默认）。
+// 系统声音采集失败且非 context 取消时，自动回退到默认麦克风继续采集；
+// 指定程序不可用/未运行/退出/采集失败时回退系统声音，再失败才走麦克风回退。
+func captureSubtitleSource(ctx context.Context, cfg store.SubtitleAudioConfig, cb func([]byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch cfg.Source {
+	case store.AudioSourceMic:
+		return subtitleCaptureDeviceFn(ctx, sampleRate, channels, frameDuration, cfg.DeviceID, cb)
+	case store.AudioSourceProcess:
+		return captureSubtitleProcessSource(ctx, cfg, cb)
+	default:
+		return captureSubtitleSystemWithMicFallback(ctx, cb)
+	}
 }
 
 func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
@@ -1124,23 +1513,26 @@ func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
 		r.eng.app.SetOverlayAudioLevel(0)
 	}()
 
-	source, deviceID, srcErr := store.LoadSubtitleAudioSource()
+	cfg, srcErr := subtitleLoadAudioConfigFn()
 	if srcErr != nil {
-		log.Printf("[SUB][AUDIO] load subtitle audio source failed: %v, default system", srcErr)
-		source = store.AudioSourceSystem
-		deviceID = mic.DefaultDeviceID
+		log.Printf("[SUB][AUDIO] load subtitle audio config failed: %v, default system", srcErr)
+		cfg = store.SubtitleAudioConfig{Source: store.AudioSourceSystem, DeviceID: mic.DefaultDeviceID}
 	}
-	if source == store.AudioSourceMic {
-		log.Printf("[SUB][AUDIO] source=mic device=%d", deviceID)
-	} else {
+	switch cfg.Source {
+	case store.AudioSourceMic:
+		log.Printf("[SUB][AUDIO] source=mic device=%d", cfg.DeviceID)
+	case store.AudioSourceProcess:
+		log.Printf("[SUB][AUDIO] source=process path=%q pid=%d start=%d", cfg.ProcessPath, cfg.ProcessPID, cfg.ProcessStartTime)
+	default:
 		log.Printf("[SUB][AUDIO] source=system")
 	}
 
 	startMs := time.Now().UnixMilli()
 	var frameIdx int64
 	var level float64
-	fallbackCtx := context.WithValue(r.captureCtx, subtitleFallbackNotifyKey{}, r.notifySystemAudioFallback)
-	err := captureSubtitleSource(fallbackCtx, source, deviceID, func(pcm []byte) error {
+	fallbackCtx := context.WithValue(r.captureCtx, subtitleFallbackNotifyKey{}, r.notifyAudioFallback)
+	fallbackCtx = context.WithValue(fallbackCtx, subtitleSourceSwitchKey{}, r.resetSilenceForSourceSwitch)
+	err := captureSubtitleSource(fallbackCtx, cfg, func(pcm []byte) error {
 		select {
 		case <-r.captureCtx.Done():
 			return context.Canceled
@@ -1200,6 +1592,11 @@ func (r *subtitleRun) loop() {
 		log.Printf("[SUB] encoder init failed: %v", err)
 		r.mu.Lock()
 		r.stopping = true
+		r.noticeSeq++
+		r.noticeText = ""
+		r.noticeLevel = 0
+		r.baseStatus = subtitleStatusInitError
+		r.baseLevel = tray.OverlayError
 		r.status = subtitleStatusInitError
 		r.level = tray.OverlayError
 		r.mu.Unlock()
@@ -1453,7 +1850,7 @@ func (r *subtitleRun) runConnected(cs *subtitleConnState) subtitleExit {
 				return subtitleExitFinish
 			}
 		} else if !cs.replaying {
-			if rotate, reason := r.shouldRotate(time.Now(), cs.connectedSince, cs.gotFinal); rotate {
+			if rotate, reason := r.shouldRotateSession(time.Now(), cs); rotate {
 				log.Printf("[SUB][ROTATE] trigger=%s", reason)
 				return subtitleExitRotate
 			}
