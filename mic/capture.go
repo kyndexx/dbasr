@@ -72,6 +72,9 @@ type Capture struct {
 	frameBytes    int
 	numBufs       int
 
+	deviceID       uint32
+	deviceExplicit bool
+
 	event  syscall.Handle
 	waveIn uintptr
 
@@ -88,19 +91,25 @@ type Capture struct {
 }
 
 func NewCapture(sampleRate, channels, frameDurationMs int) *Capture {
+	return newCaptureWithDevice(sampleRate, channels, frameDurationMs, 0, false)
+}
+
+func newCaptureWithDevice(sampleRate, channels, frameDurationMs int, deviceID uint32, explicit bool) *Capture {
 	frameBytes := sampleRate * frameDurationMs / 1000 * channels * 2
 	return &Capture{
-		sampleRate:    sampleRate,
-		channels:      channels,
-		frameDuration: frameDurationMs,
-		frameBytes:    frameBytes,
-		numBufs:       numBuffers,
-		headers:       make([]WaveHdr, numBuffers),
-		bufs:          make([][]byte, numBuffers),
-		prepared:      make([]bool, numBuffers),
-		bufActive:     make([]bool, numBuffers),
-		dataCh:        make(chan []byte, 128),
-		closeCh:       make(chan struct{}),
+		sampleRate:     sampleRate,
+		channels:       channels,
+		frameDuration:  frameDurationMs,
+		frameBytes:     frameBytes,
+		numBufs:        numBuffers,
+		deviceID:       deviceID,
+		deviceExplicit: explicit,
+		headers:        make([]WaveHdr, numBuffers),
+		bufs:           make([][]byte, numBuffers),
+		prepared:       make([]bool, numBuffers),
+		bufActive:      make([]bool, numBuffers),
+		dataCh:         make(chan []byte, 128),
+		closeCh:        make(chan struct{}),
 	}
 }
 
@@ -136,6 +145,9 @@ func (c *Capture) Start() error {
 	}
 
 	preferred := PreferredDeviceID()
+	if c.deviceExplicit {
+		preferred = c.deviceID
+	}
 	var ret uintptr
 	if preferred == DefaultDeviceID || preferred == 0 {
 		ret = open(WAVE_MAPPER)
@@ -296,9 +308,21 @@ func (c *Capture) Close() {
 	})
 }
 
-// CaptureRecord 持续采集麦克风 PCM，直到 ctx 取消或回调返回错误。
+// CaptureRecord 使用当前首选麦克风持续采集 PCM，直到 ctx 取消或回调返回错误。
 func CaptureRecord(ctx context.Context, sampleRate, channels, frameDurationMs int, onFrame func([]byte) error) error {
 	c := NewCapture(sampleRate, channels, frameDurationMs)
+	return captureRecordLoop(ctx, c, onFrame)
+}
+
+// CaptureRecordDevice 使用指定 waveIn 设备持续采集 PCM，直到 ctx 取消或回调返回错误。
+// deviceID 为 DefaultDeviceID 或 0 时使用系统默认输入设备（WAVE_MAPPER）；
+// 指定设备打开失败时回退到 WAVE_MAPPER。
+func CaptureRecordDevice(ctx context.Context, sampleRate, channels, frameDurationMs int, deviceID uint32, onFrame func([]byte) error) error {
+	c := newCaptureWithDevice(sampleRate, channels, frameDurationMs, deviceID, true)
+	return captureRecordLoop(ctx, c, onFrame)
+}
+
+func captureRecordLoop(ctx context.Context, c *Capture, onFrame func([]byte) error) error {
 	if err := c.Start(); err != nil {
 		return fmt.Errorf("start capture: %w", err)
 	}

@@ -62,8 +62,8 @@ func DefaultSubtitleConfig() SubtitleConfig {
 		Lines:        SubtitleDefaultLines,
 		Opacity:      SubtitleDefaultOpacity,
 		Width:        SubtitleDefaultWidth,
-		ClickThrough: true,
-		Locked:       true,
+		ClickThrough: false,
+		Locked:       false,
 	}
 }
 
@@ -85,7 +85,7 @@ func subtitleRangeOrDefault(v, def, min, max int) int {
 }
 
 // NormalizeSubtitleConfig 修正内存/待保存配置中的空值与越界值。
-// 不修改布尔开关（false 是合法显式设置）。
+// 不修改布尔开关（默认 false/false 允许拖动，旧配置中显式保存的 true/false 会被保留）。
 func NormalizeSubtitleConfig(c SubtitleConfig) SubtitleConfig {
 	d := DefaultSubtitleConfig()
 	c.Hotkey = strings.TrimSpace(c.Hotkey)

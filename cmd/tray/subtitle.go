@@ -14,15 +14,17 @@ import (
 	"online_asr_go/asr"
 	"online_asr_go/mic"
 	"online_asr_go/sami"
+	"online_asr_go/store"
 	"online_asr_go/tray"
 )
 
 const (
-	subtitleStatusListening    = "实时字幕 · 聆听中"
-	subtitleStatusReconnecting = "网络波动，正在重连…"
-	subtitleStatusStopped      = "已停止"
-	subtitleStatusMicError     = "麦克风异常"
-	subtitleStatusInitError    = "初始化失败"
+	subtitleStatusListening      = "实时字幕 · 聆听中"
+	subtitleStatusReconnecting   = "网络波动，正在重连…"
+	subtitleStatusStopped        = "已停止"
+	subtitleStatusMicError       = "麦克风异常"
+	subtitleStatusInitError      = "初始化失败"
+	subtitleStatusSystemFallback = "系统无声音，已切麦克风"
 
 	// 悬浮窗正文只渲染最近一小段，完整文本另行同步给托盘“复制全部字幕”。
 	subtitleTailRunes = 400
@@ -530,11 +532,32 @@ func (r *subtitleRun) requestStop(status string, level tray.OverlayLevel) {
 		r.stopCancel()
 
 		app := r.eng.app
-		app.SetOverlayAudioLevel(0)
-		app.SetSubtitleFullText(full)
-		app.UpdateSubtitleOverlay(status, tailWindow(full, subtitleTailRunes), level)
-		app.SetSubtitleActive(false)
+		stopSubtitleUI(
+			app.SetOverlayAudioLevel,
+			app.SetSubtitleFullText,
+			app.UpdateSubtitleOverlay,
+			app.HideSubtitleOverlay,
+			app.SetSubtitleActive,
+			full, status, level,
+		)
 	})
+}
+
+// stopSubtitleUI 统一停止时的 UI 收尾顺序：电平归零、保留完整字幕、
+// 更新状态正文后隐藏悬浮窗并复位托盘状态。
+func stopSubtitleUI(
+	setLevel func(float64),
+	setFullText func(string),
+	updateOverlay func(string, string, tray.OverlayLevel),
+	hideOverlay func(),
+	setActive func(bool),
+	full, status string, level tray.OverlayLevel,
+) {
+	setLevel(0)
+	setFullText(full)
+	updateOverlay(status, tailWindow(full, subtitleTailRunes), level)
+	hideOverlay()
+	setActive(false)
 }
 
 func (r *subtitleRun) setStatusIfNotStopping(status string, level tray.OverlayLevel) {
@@ -618,12 +641,76 @@ func (r *subtitleRun) finalize() {
 	}
 	app := r.eng.app
 	app.SetOverlayAudioLevel(0)
+	app.HideSubtitleOverlay()
 	r.eng.client.Reset()
 	wasActive := r.eng.subtitle.finishRun(r)
 	if wasActive {
 		app.SetSubtitleActive(false)
 	}
 	r.eng.prewarm()
+}
+
+type subtitleFallbackNotifyKey struct{}
+
+var (
+	subtitleCaptureSystemFn = mic.CaptureSystemRecord
+	subtitleCaptureDeviceFn = mic.CaptureRecordDevice
+)
+
+// captureSubtitleSource 根据字幕输入源选择系统声音（默认）或麦克风采集。
+// 系统声音采集失败且非 context 取消时，自动回退到默认麦克风继续采集。
+func captureSubtitleSource(ctx context.Context, source string, deviceID uint32, cb func([]byte) error) error {
+	if source == store.AudioSourceMic {
+		return subtitleCaptureDeviceFn(ctx, sampleRate, channels, frameDuration, deviceID, cb)
+	}
+	err := subtitleCaptureSystemFn(ctx, sampleRate, channels, frameDuration, cb)
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	log.Printf("[SUB][AUDIO] system capture failed: %v, fallback mic", err)
+	if notify, ok := ctx.Value(subtitleFallbackNotifyKey{}).(func()); ok && notify != nil {
+		notify()
+	}
+	return subtitleCaptureDeviceFn(ctx, sampleRate, channels, frameDuration, mic.DefaultDeviceID, cb)
+}
+
+func (r *subtitleRun) notifySystemAudioFallback() {
+	r.mu.Lock()
+	if r.stopping {
+		r.mu.Unlock()
+		return
+	}
+	prevStatus, prevLevel := r.status, r.level
+	r.status = subtitleStatusSystemFallback
+	r.level = tray.OverlayWarning
+	r.mu.Unlock()
+	r.eng.app.SetSubtitleStatus(subtitleStatusSystemFallback, tray.OverlayWarning)
+
+	go func() {
+		if !sleepCtx(r.stopCtx, 2500*time.Millisecond) {
+			return
+		}
+		r.mu.Lock()
+		if r.stopping || r.status != subtitleStatusSystemFallback {
+			r.mu.Unlock()
+			return
+		}
+		restoreStatus, restoreLevel := prevStatus, prevLevel
+		if restoreStatus == "" || restoreStatus == subtitleStatusSystemFallback {
+			restoreStatus = subtitleStatusListening
+			restoreLevel = tray.OverlayRecording
+		}
+		r.status = restoreStatus
+		r.level = restoreLevel
+		r.mu.Unlock()
+		r.eng.app.SetSubtitleStatus(restoreStatus, restoreLevel)
+	}()
 }
 
 func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
@@ -633,10 +720,23 @@ func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
 		r.eng.app.SetOverlayAudioLevel(0)
 	}()
 
+	source, deviceID, srcErr := store.LoadSubtitleAudioSource()
+	if srcErr != nil {
+		log.Printf("[SUB][AUDIO] load subtitle audio source failed: %v, default system", srcErr)
+		source = store.AudioSourceSystem
+		deviceID = mic.DefaultDeviceID
+	}
+	if source == store.AudioSourceMic {
+		log.Printf("[SUB][AUDIO] source=mic device=%d", deviceID)
+	} else {
+		log.Printf("[SUB][AUDIO] source=system")
+	}
+
 	startMs := time.Now().UnixMilli()
 	var frameIdx int64
 	var level float64
-	err := mic.CaptureRecord(r.captureCtx, sampleRate, channels, frameDuration, func(pcm []byte) error {
+	fallbackCtx := context.WithValue(r.captureCtx, subtitleFallbackNotifyKey{}, r.notifySystemAudioFallback)
+	err := captureSubtitleSource(fallbackCtx, source, deviceID, func(pcm []byte) error {
 		select {
 		case <-r.captureCtx.Done():
 			return context.Canceled
@@ -667,7 +767,7 @@ func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
 		return nil
 	})
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		log.Printf("[SUB][MIC] capture error: %v", err)
+		log.Printf("[SUB][AUDIO] capture error: %v", err)
 		if r.stopRequested() || r.ctx.Err() != nil {
 			return
 		}

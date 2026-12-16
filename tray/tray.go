@@ -62,6 +62,8 @@ var (
 	procSetWindowLongW           = user32.NewProc("SetWindowLongW")
 	procSetCapture               = user32.NewProc("SetCapture")
 	procReleaseCapture           = user32.NewProc("ReleaseCapture")
+	procLoadCursorW              = user32.NewProc("LoadCursorW")
+	procSetCursor                = user32.NewProc("SetCursor")
 	procGetDpiForSystem          = user32.NewProc("GetDpiForSystem")
 	procSetProcessDpiContext     = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware       = user32.NewProc("SetProcessDPIAware")
@@ -129,6 +131,8 @@ const (
 	WM_DESTROY        = 0x0002
 	WM_PAINT          = 0x000F
 	WM_CONTEXTMENU    = 0x007B
+	WM_SETCURSOR      = 0x0020
+	WM_CANCELMODE     = 0x001F
 	WM_HOTKEY         = 0x0312
 	WM_USER           = 0x0400
 	WM_UPDATE_OVERLAY = WM_USER + 103
@@ -189,6 +193,7 @@ const (
 	HTTRANSPARENT = -1
 	HTCLIENT      = 1
 	MA_NOACTIVATE = 3
+	IDC_SIZEALL   = 32644
 
 	NIM_ADD     = 0
 	NIM_MODIFY  = 1
@@ -971,8 +976,9 @@ func (a *App) showTrayMenu() {
 		menuCopyLast       = 6
 		menuSettings       = 7
 		menuMicrophone     = 8
-		menuStatus         = 9
-		menuExit           = 10
+		menuSubtitleAudio  = 9
+		menuStatus         = 10
+		menuExit           = 11
 	)
 	a.mu.Lock()
 	subActive := a.subtitleActive
@@ -998,6 +1004,7 @@ func (a *App) showTrayMenu() {
 	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	appendMenuString(menu, MF_STRING, menuSettings, "设置…")
 	appendMenuString(menu, MF_STRING, menuMicrophone, "麦克风输入…")
+	appendMenuString(menu, MF_STRING, menuSubtitleAudio, "字幕输入设备…")
 	appendMenuString(menu, MF_STRING, menuStatus, "状态/关于")
 	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	appendMenuString(menu, MF_STRING, menuExit, "退出")
@@ -1044,6 +1051,8 @@ func (a *App) showTrayMenu() {
 		a.showSettingsDialog()
 	case menuMicrophone:
 		a.showMicSettingsDialog()
+	case menuSubtitleAudio:
+		a.showSubtitleAudioDialog()
 	case menuStatus:
 		a.showStatusDialog()
 	case menuExit:

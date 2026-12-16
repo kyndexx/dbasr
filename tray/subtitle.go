@@ -143,7 +143,10 @@ func (a *App) handleSubtitleToggle() {
 	go fn()
 }
 
-func (a *App) hideSubtitleWindow() {
+// HideSubtitleOverlay 可靠隐藏字幕悬浮窗并停止动画/渲染定时器。
+// 只隐藏显示状态，保留 subtitleFullText、subText/subStatus 等历史内容，
+// 后续仍可从托盘“显示字幕窗口”恢复或“复制全部字幕”。
+func (a *App) HideSubtitleOverlay() {
 	a.mu.Lock()
 	a.subtitleHidden = true
 	var post bool
@@ -155,6 +158,10 @@ func (a *App) hideSubtitleWindow() {
 	if post {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+}
+
+func (a *App) hideSubtitleWindow() {
+	a.HideSubtitleOverlay()
 }
 
 func (a *App) showSubtitleWindow() {

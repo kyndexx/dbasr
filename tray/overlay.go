@@ -429,8 +429,22 @@ func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) u
 		if a.overSubtitle {
 			return MA_NOACTIVATE
 		}
-	case WM_LBUTTONDOWN:
+	case WM_SETCURSOR:
+		if a.overSubtitle && a.overVisible {
+			if uint32(lParam&0xffff) == HTCLIENT && a.subtitleDragAllowed() {
+				cur, _, _ := procLoadCursorW.Call(0, IDC_SIZEALL)
+				if cur != 0 {
+					procSetCursor.Call(cur)
+				}
+				return 1
+			}
+		}
+	case WM_LBUTTONDBLCLK:
 		if a.overSubtitle {
+			return 0
+		}
+	case WM_LBUTTONDOWN:
+		if a.overSubtitle && a.overVisible {
 			if a.subtitleDragAllowed() {
 				var pt POINT
 				procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -463,10 +477,18 @@ func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) u
 					procSetWindowPos.Call(hwnd, 0, uintptr(nx), uintptr(ny), 0, 0, SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)
 					a.overX, a.overY = nx, ny
 				}
-				a.saveSubtitlePosition(a.overX, a.overY)
+				if a.overX != a.dragStartX || a.overY != a.dragStartY {
+					a.saveSubtitlePosition(a.overX, a.overY)
+				}
 			}
 			return 0
 		}
+	case WM_CANCELMODE:
+		if a.dragActive {
+			a.dragActive = false
+			procReleaseCapture.Call()
+		}
+		return 0
 	case WM_CAPTURECHANGED:
 		a.dragActive = false
 		return 0

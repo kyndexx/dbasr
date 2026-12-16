@@ -1,9 +1,16 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"online_asr_go/mic"
+	"online_asr_go/store"
+	"online_asr_go/tray"
 )
 
 func TestTailWindow(t *testing.T) {
@@ -231,4 +238,191 @@ func TestTailWindowDoesNotSplitUTF8(t *testing.T) {
 	if !strings.HasPrefix(got, "汉") {
 		t.Fatalf("unexpected prefix")
 	}
+}
+
+func TestStopSubtitleUIHidesAndPreservesFullText(t *testing.T) {
+	full := strings.Repeat("字幕内容", 120) // 480 runes，正文应截断到尾部 400
+	var calls []string
+	var gotLevel float64
+	var gotFull string
+	var gotStatus, gotText string
+	var gotOverlayLevel tray.OverlayLevel
+	var gotActive bool
+
+	stopSubtitleUI(
+		func(v float64) { calls = append(calls, "level"); gotLevel = v },
+		func(s string) { calls = append(calls, "full"); gotFull = s },
+		func(status, text string, level tray.OverlayLevel) {
+			calls = append(calls, "overlay")
+			gotStatus, gotText, gotOverlayLevel = status, text, level
+		},
+		func() { calls = append(calls, "hide") },
+		func(active bool) { calls = append(calls, "active"); gotActive = active },
+		full, subtitleStatusStopped, tray.OverlayPreparing,
+	)
+
+	wantOrder := []string{"level", "full", "overlay", "hide", "active"}
+	if !reflect.DeepEqual(calls, wantOrder) {
+		t.Fatalf("call order = %v, want %v", calls, wantOrder)
+	}
+	if gotLevel != 0 {
+		t.Fatalf("audio level = %v, want 0", gotLevel)
+	}
+	if gotFull != full {
+		t.Fatalf("full text was not preserved")
+	}
+	if gotStatus != subtitleStatusStopped || gotOverlayLevel != tray.OverlayPreparing {
+		t.Fatalf("overlay status/level = %q/%v", gotStatus, gotOverlayLevel)
+	}
+	if gotText != tailWindow(full, subtitleTailRunes) || len([]rune(gotText)) != subtitleTailRunes {
+		t.Fatalf("overlay text tail mismatch: len=%d", len([]rune(gotText)))
+	}
+	if gotActive {
+		t.Fatal("subtitle active should be false after stop")
+	}
+}
+
+type captureCall struct {
+	sampleRate    int
+	channels      int
+	frameDuration int
+	deviceID      uint32
+}
+
+func swapSubtitleCaptureFns(
+	t *testing.T,
+	sysFn func(context.Context, int, int, int, func([]byte) error) error,
+	devFn func(context.Context, int, int, int, uint32, func([]byte) error) error,
+) {
+	t.Helper()
+	oldSys, oldDev := subtitleCaptureSystemFn, subtitleCaptureDeviceFn
+	subtitleCaptureSystemFn = sysFn
+	subtitleCaptureDeviceFn = devFn
+	t.Cleanup(func() {
+		subtitleCaptureSystemFn = oldSys
+		subtitleCaptureDeviceFn = oldDev
+	})
+}
+
+func TestCaptureSubtitleSourceSelection(t *testing.T) {
+	cb := func([]byte) error { return nil }
+
+	t.Run("mic source passes saved device id", func(t *testing.T) {
+		var sysCalls, devCalls int
+		var devCall captureCall
+		swapSubtitleCaptureFns(t, func(_ context.Context, sr, ch, fd int, _ func([]byte) error) error {
+			sysCalls++
+			return nil
+		}, func(_ context.Context, sr, ch, fd int, id uint32, _ func([]byte) error) error {
+			devCalls++
+			devCall = captureCall{sr, ch, fd, id}
+			return nil
+		})
+		if err := captureSubtitleSource(context.Background(), store.AudioSourceMic, 42, cb); err != nil {
+			t.Fatalf("captureSubtitleSource: %v", err)
+		}
+		if sysCalls != 0 || devCalls != 1 {
+			t.Fatalf("calls sys=%d dev=%d, want sys=0 dev=1", sysCalls, devCalls)
+		}
+		if devCall != (captureCall{sampleRate, channels, frameDuration, 42}) {
+			t.Fatalf("device call args = %+v", devCall)
+		}
+	})
+
+	t.Run("default system source", func(t *testing.T) {
+		var sysCalls, devCalls int
+		var sysCall captureCall
+		swapSubtitleCaptureFns(t, func(_ context.Context, sr, ch, fd int, _ func([]byte) error) error {
+			sysCalls++
+			sysCall = captureCall{sr, ch, fd, 0}
+			return nil
+		}, func(context.Context, int, int, int, uint32, func([]byte) error) error {
+			devCalls++
+			return nil
+		})
+		for _, src := range []string{store.AudioSourceSystem, ""} {
+			if err := captureSubtitleSource(context.Background(), src, 99, cb); err != nil {
+				t.Fatalf("captureSubtitleSource(%q): %v", src, err)
+			}
+		}
+		if sysCalls != 2 || devCalls != 0 {
+			t.Fatalf("calls sys=%d dev=%d, want sys=2 dev=0", sysCalls, devCalls)
+		}
+		if sysCall != (captureCall{sampleRate, channels, frameDuration, 0}) {
+			t.Fatalf("system call args = %+v", sysCall)
+		}
+	})
+
+	t.Run("system failure falls back to default mic", func(t *testing.T) {
+		var devCalls int
+		var devID uint32
+		var notified int
+		swapSubtitleCaptureFns(t, func(_ context.Context, sr, ch, fd int, _ func([]byte) error) error {
+			return errors.New("no playback device")
+		}, func(_ context.Context, sr, ch, fd int, id uint32, _ func([]byte) error) error {
+			devCalls++
+			devID = id
+			return nil
+		})
+		ctx := context.WithValue(context.Background(), subtitleFallbackNotifyKey{}, func() { notified++ })
+		if err := captureSubtitleSource(ctx, store.AudioSourceSystem, 0, cb); err != nil {
+			t.Fatalf("captureSubtitleSource fallback: %v", err)
+		}
+		if devCalls != 1 || devID != mic.DefaultDeviceID {
+			t.Fatalf("fallback mic calls=%d id=%d, want 1/%d", devCalls, devID, mic.DefaultDeviceID)
+		}
+		if notified != 1 {
+			t.Fatalf("fallback notify count=%d, want 1", notified)
+		}
+	})
+
+	t.Run("system failure returns mic error", func(t *testing.T) {
+		micErr := errors.New("mic unavailable")
+		swapSubtitleCaptureFns(t, func(context.Context, int, int, int, func([]byte) error) error {
+			return errors.New("system init failed")
+		}, func(context.Context, int, int, int, uint32, func([]byte) error) error {
+			return micErr
+		})
+		if err := captureSubtitleSource(context.Background(), store.AudioSourceSystem, 0, cb); !errors.Is(err, micErr) {
+			t.Fatalf("err = %v, want %v", err, micErr)
+		}
+	})
+
+	t.Run("canceled context does not fallback", func(t *testing.T) {
+		var devCalls, notified int
+		cancelErr := errors.New("system capture canceled")
+		swapSubtitleCaptureFns(t, func(context.Context, int, int, int, func([]byte) error) error {
+			return cancelErr
+		}, func(context.Context, int, int, int, uint32, func([]byte) error) error {
+			devCalls++
+			return nil
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		ctx = context.WithValue(ctx, subtitleFallbackNotifyKey{}, func() { notified++ })
+		if err := captureSubtitleSource(ctx, store.AudioSourceSystem, 0, cb); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if devCalls != 0 || notified != 0 {
+			t.Fatalf("fallback on canceled ctx: dev=%d notified=%d", devCalls, notified)
+		}
+	})
+
+	t.Run("context cancellation error does not fallback", func(t *testing.T) {
+		for _, sysErr := range []error{context.Canceled, context.DeadlineExceeded} {
+			var devCalls int
+			swapSubtitleCaptureFns(t, func(context.Context, int, int, int, func([]byte) error) error {
+				return sysErr
+			}, func(context.Context, int, int, int, uint32, func([]byte) error) error {
+				devCalls++
+				return nil
+			})
+			if err := captureSubtitleSource(context.Background(), store.AudioSourceSystem, 0, cb); !errors.Is(err, sysErr) {
+				t.Fatalf("err = %v, want %v", err, sysErr)
+			}
+			if devCalls != 0 {
+				t.Fatalf("fallback on %v: dev calls=%d", sysErr, devCalls)
+			}
+		}
+	})
 }

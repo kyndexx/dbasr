@@ -31,7 +31,7 @@ func TestSubtitleDefaultsWhenMissing(t *testing.T) {
 		t.Fatalf("LoadSubtitleConfig() = %+v, want %+v", got, want)
 	}
 	if want.Hotkey != "Ctrl+Alt+H" || want.FontSize != 17 || want.Lines != 2 ||
-		want.Opacity != 50 || want.Width != 540 || !want.ClickThrough || !want.Locked || want.HasCustomPos {
+		want.Opacity != 50 || want.Width != 540 || want.ClickThrough || want.Locked || want.HasCustomPos {
 		t.Fatalf("unexpected defaults: %+v", want)
 	}
 	if registryKeyExists(t, registrySubKey) {
@@ -176,7 +176,7 @@ func TestSubtitlePartialValuesKeepDefaults(t *testing.T) {
 		valueSubtitleHotkey:   "Ctrl+Alt+J",
 		valueSubtitleFontSize: "20",
 		valueSubtitleOpacity:  "65",
-		valueSubtitleLocked:   "false",
+		valueSubtitleLocked:   "true",
 	}
 	for name, value := range valid {
 		if err := setString(hKey, name, value); err != nil {
@@ -190,11 +190,11 @@ func TestSubtitlePartialValuesKeepDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSubtitleConfig: %v", err)
 	}
-	if got.Hotkey != "Ctrl+Alt+J" || got.FontSize != 20 || got.Opacity != 65 || got.Locked {
+	if got.Hotkey != "Ctrl+Alt+J" || got.FontSize != 20 || got.Opacity != 65 || !got.Locked {
 		t.Fatalf("valid partial values not loaded: %+v", got)
 	}
 	if got.Lines != SubtitleDefaultLines || got.Width != SubtitleDefaultWidth ||
-		!got.ClickThrough || got.HasCustomPos || got.PosX != 0 || got.PosY != 0 {
+		got.ClickThrough || got.HasCustomPos || got.PosX != 0 || got.PosY != 0 {
 		t.Fatalf("missing values did not fall back to defaults: %+v", got)
 	}
 }

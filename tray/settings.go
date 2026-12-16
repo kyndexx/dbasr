@@ -255,6 +255,7 @@ type settingsLayout struct {
 	divider2Y     int32
 	langLbl       settingsRECT
 	langNote      settingsRECT
+	subInput      settingsRECT
 	divider3Y     int32
 	autoLbl       settingsRECT
 	autoDesc      settingsRECT
@@ -316,6 +317,7 @@ type settingsState struct {
 	recording    bool
 	recordingSub bool
 	subCfg       store.SubtitleConfig
+	subInputName string
 	autoEnabled  bool
 	hover        int
 	pressed      int
@@ -428,6 +430,7 @@ func (s *settingsState) layout() settingsLayout {
 		divider2Y:     divider2Y,
 		langLbl:       settingsRECT{Left: pad, Top: langLblTop, Right: w - pad, Bottom: langLblTop + langLblH},
 		langNote:      settingsRECT{Left: pad, Top: langNoteTop, Right: w - pad, Bottom: langNoteTop + langNoteH},
+		subInput:      settingsRECT{Left: pad, Top: langNoteTop + s.scale(20), Right: w - pad, Bottom: langNoteTop + langNoteH},
 		divider3Y:     divider3Y,
 		autoLbl:       settingsRECT{Left: pad, Top: autoTop, Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(22)},
 		autoDesc:      settingsRECT{Left: pad, Top: autoTop + s.scale(20), Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(42)},
@@ -958,6 +961,12 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 	settingsDrawText(hdc, s.fontSmall, settingsRGB(176, 184, 205),
 		"自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等",
 		lay.langNote, settingsDTLeft|settingsDTWordBreak|settingsDTNoPrefix)
+	subInputText := s.subInputName
+	if strings.TrimSpace(subInputText) == "" {
+		subInputText = "系统声音（默认）"
+	}
+	settingsDrawText(hdc, s.fontSmall, mutedColor, "字幕输入："+subInputText, lay.subInput,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
 
 	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider3Y, Right: w - s.scale(24), Bottom: lay.divider3Y + divH}, s.brDivider)
 
@@ -1523,10 +1532,11 @@ func newSettingsState(a *App) *settingsState {
 		subCfg = a.subtitleConfig()
 	}
 	s := &settingsState{
-		app:         a,
-		dpi:         dpi,
-		subCfg:      subCfg,
-		statusLevel: settingsStatusNeutral,
+		app:          a,
+		dpi:          dpi,
+		subCfg:       subCfg,
+		subInputName: subtitleAudioInputName(),
+		statusLevel:  settingsStatusNeutral,
 	}
 	s.initPalette()
 	s.createFonts()
@@ -1882,14 +1892,15 @@ func (a *App) showStatusDialog() {
 			}
 		}
 	}
+	subInputName := subtitleAudioInputName()
 	text := fmt.Sprintf(
-		"当前快捷键：%s\n字幕快捷键：%s\n麦克风输入：%s\n开机启动：%s\nDeviceID：%s\nToken：%s\n\n"+
+		"当前快捷键：%s\n字幕快捷键：%s\n麦克风输入：%s\n字幕输入：%s\n开机启动：%s\nDeviceID：%s\nToken：%s\n\n"+
 			"实时字幕：字号 %d px / %d 行 / 不透明度 %d%% / 宽度 %d px\n"+
 			"语言模式：自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等\n\n"+
 			"调试日志：默认不写文件\n"+
 			"设置环境变量 DOUBAOIME_DEBUG=1 后写入：\n"+
 			"%%TEMP%%\\doubaoime-debug.log",
-		hotkey, subHotkey, inputDevice, autostart, deviceID, tokenState,
+		hotkey, subHotkey, inputDevice, subInputName, autostart, deviceID, tokenState,
 		subCfg.FontSize, subCfg.Lines, subCfg.Opacity, subCfg.Width,
 	)
 	title := settingsUTF16Ptr("豆包语音输入 - 状态")
