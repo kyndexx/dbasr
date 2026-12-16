@@ -95,7 +95,7 @@ func (a *App) overlayLayout() overlayLayout {
 	if u <= 0 {
 		u = 1
 	}
-	shadowPad := a.scale(24)
+	shadowPad := a.scale(14)
 	cardW := a.scale(540)
 	padV := a.scale(16)
 	padLeft := a.scale(24)
@@ -225,6 +225,27 @@ func (a *App) clearOverlayCaches() {
 
 // —— 文字 mask 生成与缓存 ——
 
+type overlayFontSpec struct {
+	height  int32
+	weight  uintptr
+	charset uintptr
+	face    string
+}
+
+func (a *App) fontSpecFor(font uintptr) (overlayFontSpec, bool) {
+	switch font {
+	case a.hwndFont:
+		return overlayFontSpec{height: -a.scale(20), weight: 500, charset: 134, face: "Microsoft YaHei UI"}, true
+	case a.hwndHintFont:
+		return overlayFontSpec{height: -a.scale(15), weight: 500, charset: 134, face: "Microsoft YaHei UI"}, true
+	case a.hwndStatusFont:
+		return overlayFontSpec{height: -a.scale(12), weight: 600, charset: 134, face: "Microsoft YaHei UI"}, true
+	case a.hwndTimeFont:
+		return overlayFontSpec{height: -a.scale(12), weight: 600, charset: 1, face: "Segoe UI"}, true
+	}
+	return overlayFontSpec{}, false
+}
+
 func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintptr) *textMask {
 	if font == 0 || text == "" {
 		return nil
@@ -246,12 +267,41 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 	if single {
 		mw += 2
 	}
+
+	// 2x 超采样渲染文字 mask，再盒式降采样，明显改善小字号中文/字母的边缘锯齿。
+	const ss = 2
+	renderFont := font
+	scale := 1
+	if spec, ok := a.fontSpecFor(font); ok {
+		face := utf16Ptr(spec.face)
+		if sf := createUIFont(spec.height*ss, spec.weight, spec.charset, face); sf != 0 {
+			renderFont = sf
+			scale = ss
+			defer procDeleteObject.Call(sf)
+			if single {
+				r2 := a.measureTextRect(sf, text, 0, flags)
+				mw = (int(r2.Right-r2.Left)+ss-1)/ss + 2
+				mh = (int(r2.Bottom-r2.Top) + ss - 1) / ss
+			} else {
+				w2 := width * ss
+				if w2 <= 0 {
+					w2 = int32(mw * ss)
+				}
+				r2 := a.measureTextRect(sf, text, w2, flags)
+				mh = (int(r2.Bottom-r2.Top) + ss - 1) / ss
+			}
+			if mw <= 0 || mh <= 0 {
+				return nil
+			}
+		}
+	}
 	if mw > 4096 {
 		mw = 4096
 	}
 	if mh > 4096 {
 		mh = 4096
 	}
+	rw, rh := mw*scale, mh*scale
 
 	hdc, _, _ := procCreateCompatibleDC.Call(0)
 	if hdc == 0 {
@@ -259,8 +309,8 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 	}
 	var bmi BITMAPINFO
 	bmi.Header.BiSize = uint32(unsafe.Sizeof(BITMAPINFOHEADER{}))
-	bmi.Header.BiWidth = int32(mw)
-	bmi.Header.BiHeight = -int32(mh)
+	bmi.Header.BiWidth = int32(rw)
+	bmi.Header.BiHeight = -int32(rh)
 	bmi.Header.BiPlanes = 1
 	bmi.Header.BiBitCount = 32
 	bmi.Header.BiCompression = BI_RGB
@@ -274,16 +324,16 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 		return nil
 	}
 	oldBmp, _, _ := procSelectObject.Call(hdc, hBmp)
-	raw := unsafe.Slice((*byte)(bits), mw*mh*4)
+	raw := unsafe.Slice((*byte)(bits), rw*rh*4)
 	for i := range raw {
 		raw[i] = 0
 	}
-	oldFont, _, _ := procSelectObject.Call(hdc, font)
+	oldFont, _, _ := procSelectObject.Call(hdc, renderFont)
 	procSetBkMode.Call(hdc, TRANSPARENT)
 	procSetTextColor.Call(hdc, 0x00FFFFFF)
 	u := utf16Units(text)
 	if len(u) > 0 {
-		tr := RECT{Left: 0, Top: 0, Right: int32(mw), Bottom: int32(mh)}
+		tr := RECT{Left: 0, Top: 0, Right: int32(rw), Bottom: int32(rh)}
 		procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)), uintptr(unsafe.Pointer(&tr)), flags)
 	}
 	if oldFont != 0 {
@@ -293,15 +343,34 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 		procSelectObject.Call(hdc, oldBmp)
 	}
 	m := &textMask{w: mw, h: mh, a: make([]byte, mw*mh)}
-	for i := 0; i < mw*mh; i++ {
-		b := uint32(raw[i*4])
-		g := uint32(raw[i*4+1])
-		rr := uint32(raw[i*4+2])
-		cov := (rr*77 + g*150 + b*29) >> 8
-		if cov > 255 {
-			cov = 255
+	if scale == 1 {
+		for i := 0; i < mw*mh; i++ {
+			b := uint32(raw[i*4])
+			g := uint32(raw[i*4+1])
+			rr := uint32(raw[i*4+2])
+			cov := (rr*77 + g*150 + b*29) >> 8
+			if cov > 255 {
+				cov = 255
+			}
+			m.a[i] = byte(cov)
 		}
-		m.a[i] = byte(cov)
+	} else {
+		for y := 0; y < mh; y++ {
+			for x := 0; x < mw; x++ {
+				var sum uint32
+				for sy := 0; sy < scale; sy++ {
+					rowBase := ((y*scale + sy) * rw) * 4
+					for sx := 0; sx < scale; sx++ {
+						off := rowBase + (x*scale+sx)*4
+						b := uint32(raw[off])
+						g := uint32(raw[off+1])
+						rr := uint32(raw[off+2])
+						sum += (rr*77 + g*150 + b*29) >> 8
+					}
+				}
+				m.a[y*mw+x] = byte(sum / uint32(scale*scale))
+			}
+		}
 	}
 	procDeleteObject.Call(hBmp)
 	procDeleteDC.Call(hdc)
@@ -624,10 +693,10 @@ func drawCapsule(pix []byte, winW, winH int, cx, cy, hw, hh, expand, cr, cg, cb,
 		for x := x0; x < x1; x++ {
 			px := float64(x) + 0.5
 			d := roundRectSDF(px, py, cx, cy, hw, hh, rad) - expand
-			if d >= 0.5 {
+			if d >= 0.7 {
 				continue
 			}
-			cov := clamp01(0.5 - d)
+			cov := smoothstep(0.7, -0.7, d)
 			if cov > 0 {
 				overPixel(pix, row+x*4, cr, cg, cb, alpha*cov)
 			}
@@ -661,7 +730,7 @@ func drawCircle(pix []byte, winW, winH int, cx, cy, radius, cr, cg, cb, alpha fl
 		for x := x0; x < x1; x++ {
 			px := float64(x) + 0.5
 			dist := math.Hypot(px-cx, py-cy)
-			cov := clamp01(radius + 0.5 - dist)
+			cov := smoothstep(0.7, -0.7, dist-radius)
 			if cov > 0 {
 				overPixel(pix, row+x*4, cr, cg, cb, alpha*cov)
 			}
@@ -708,7 +777,7 @@ func drawSegment(pix []byte, winW, winH int, x1, y1, x2, y2, halfThick, cr, cg, 
 			dx := px - (x1 + t*vx)
 			dy := py - (y1 + t*vy)
 			dist := math.Hypot(dx, dy)
-			cov := clamp01(halfThick + 0.5 - dist)
+			cov := smoothstep(0.7, -0.7, dist-halfThick)
 			if cov > 0 {
 				overPixel(pix, row+x*4, cr, cg, cb, alpha*cov)
 			}
@@ -835,16 +904,18 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 	rad := math.Min(halfH, lay.radius)
 	u := lay.unit
 
-	shadowBlur := 9.0 * u
-	shadowOffY := 4.0 * u
-	shadowAlpha := 0.36
+	shadowBlur := 4.5 * u
+	shadowOffY := 2.0 * u
+	shadowAlpha := 0.22
 
 	accent := levelColorF(st.Level)
 	cyMid := cardTop + height*0.5
 	indCX := cardLeft + float64(lay.padLeft) + float64(lay.indW)*0.5
 	glowR := 26.0 * u
 
-	// 1) 柔和外阴影 + 半透明磨砂玻璃底板 + 顶部高光 + 轻边框
+	const edgeAA = 0.75
+
+	// 1) 轻薄外阴影 + 半透明磨砂玻璃底板 + 顶部高光 + 轻边框
 	for y := 0; y < winH; y++ {
 		py := float64(y) + 0.5
 		row := y * winW * 4
@@ -852,17 +923,17 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 			px := float64(x) + 0.5
 			d := roundRectSDF(px, py, cxCard, cyCard, halfW, halfH, rad)
 			idx := row + x*4
-			if d > 0 && d < shadowBlur*3.2 {
+			if d > 0 && d < shadowBlur*2.4 {
 				ds := roundRectSDF(px, py-shadowOffY, cxCard, cyCard, halfW, halfH, rad)
-				if ds < shadowBlur*1.8 {
-					cov := 1 - smoothstep(-shadowBlur*0.4, shadowBlur*1.7, ds)
+				if ds < shadowBlur*1.7 {
+					cov := 1 - smoothstep(-shadowBlur*0.3, shadowBlur*1.7, ds)
 					if cov > 0 {
 						overPixel(pix, idx, 0, 0, 0, cov*shadowAlpha)
 					}
 				}
 			}
-			if d < 1.0 {
-				cov := clamp01(0.5 - d)
+			if d < edgeAA {
+				cov := smoothstep(edgeAA, -edgeAA, d)
 				if cov > 0 {
 					yRel := clamp01((py - cardTop) / height)
 					noise := glassNoise[((y&63)<<6)|(x&63)]
@@ -890,9 +961,9 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 						t := (yRel - 0.86) / 0.14
 						overPixel(pix, idx, 255, 255, 255, t*t*0.035*cov)
 					}
-					if d > -(lay.borderW + 1.2) {
-						inset := clamp01(0.5 - (d + lay.borderW))
-						ring := cov - inset
+					if d > -(lay.borderW + edgeAA) {
+						innerCov := smoothstep(edgeAA, -edgeAA, d+lay.borderW)
+						ring := cov - innerCov
 						if ring > 0 {
 							var ba float64
 							if yRel < 0.5 {
@@ -966,12 +1037,12 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 				topFade := offset > 0
 				bottomFade := offset+viewH < m.h-1
 				if a.mainShadow != nil {
-					shOff := int(math.Round(1.2 * u))
+					shOff := int(math.Round(1.0 * u))
 					if shOff < 1 {
 						shOff = 1
 					}
-					blendMainText(pix, winW, winH, a.mainShadow, textLeft, viewTop, viewBottom, offset, fadePx, topFade, bottomFade, 6, 8, 14, 0.50)
-					blendMainText(pix, winW, winH, a.mainShadow, textLeft, viewTop, viewBottom, offset-shOff, fadePx, topFade, bottomFade, 6, 8, 14, 0.42)
+					blendMainText(pix, winW, winH, a.mainShadow, textLeft, viewTop, viewBottom, offset, fadePx, topFade, bottomFade, 6, 8, 14, 0.30)
+					blendMainText(pix, winW, winH, a.mainShadow, textLeft, viewTop, viewBottom, offset-shOff, fadePx, topFade, bottomFade, 6, 8, 14, 0.20)
 				}
 				blendMainText(pix, winW, winH, m, textLeft, viewTop, viewBottom, offset, fadePx, topFade, bottomFade, 250, 251, 253, 0.99)
 			}
@@ -988,8 +1059,8 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 				if shOff < 1 {
 					shOff = 1
 				}
-				blendMask(pix, winW, winH, cm.shadow, dx, dy, 6, 8, 14, 0.40)
-				blendMask(pix, winW, winH, cm.shadow, dx, dy+shOff, 6, 8, 14, 0.36)
+				blendMask(pix, winW, winH, cm.shadow, dx, dy, 6, 8, 14, 0.26)
+				blendMask(pix, winW, winH, cm.shadow, dx, dy+shOff, 6, 8, 14, 0.20)
 			}
 			blendMask(pix, winW, winH, cm.mask, dx, dy, 240, 244, 251, 0.88)
 		}
