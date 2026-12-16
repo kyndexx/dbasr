@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -61,6 +63,7 @@ var (
 	procGetDC                    = user32.NewProc("GetDC")
 	procReleaseDC                = user32.NewProc("ReleaseDC")
 	procSetLayeredWindowAttr     = user32.NewProc("SetLayeredWindowAttributes")
+	procUpdateLayeredWindow      = user32.NewProc("UpdateLayeredWindow")
 	procSetTimer                 = user32.NewProc("SetTimer")
 	procKillTimer                = user32.NewProc("KillTimer")
 	procSetWindowRgn             = user32.NewProc("SetWindowRgn")
@@ -96,6 +99,7 @@ var (
 	procSelectObject        = gdi32.NewProc("SelectObject")
 	procCreateCompatibleDC  = gdi32.NewProc("CreateCompatibleDC")
 	procCreateCompatibleBmp = gdi32.NewProc("CreateCompatibleBitmap")
+	procCreateDIBSection    = gdi32.NewProc("CreateDIBSection")
 	procBitBlt              = gdi32.NewProc("BitBlt")
 	procDeleteDC            = gdi32.NewProc("DeleteDC")
 	procGetDeviceCaps       = gdi32.NewProc("GetDeviceCaps")
@@ -150,6 +154,7 @@ const (
 	SW_SHOW        = 5
 	SWP_NOSIZE     = 0x0001
 	SWP_NOMOVE     = 0x0002
+	SWP_NOZORDER   = 0x0004
 	SWP_NOACTIVATE = 0x0010
 	HWND_TOPMOST   = ^uintptr(0)
 
@@ -179,10 +184,16 @@ const (
 	SM_CXSMICON = 49
 	NULL_PEN    = 8
 
-	timerIDScroll = 1
-	timerIDClock  = 2
-	scrollTimerMs = 16
-	clockTimerMs  = 200
+	timerIDAnim = 1
+	animTimerMs = 33
+
+	ULW_ALPHA                       = 0x00000002
+	AC_SRC_OVER                     = 0x00
+	AC_SRC_ALPHA                    = 0x01
+	DIB_RGB_COLORS                  = 0
+	BI_RGB                          = 0
+	WCA_ACCENT_POLICY               = 19
+	ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
 
 	DWMWA_WINDOW_CORNER_PREFERENCE = 33
 	DWMWCP_ROUND                   = 2
@@ -306,14 +317,11 @@ type OverlayState struct {
 }
 
 type App struct {
-	instance       uintptr
-	hwnd           uintptr
-	overHwnd       uintptr
-	hwndFont       uintptr
-	hwndStatusFont uintptr
-	hwndTimeFont   uintptr
-	hotkeyID       int
-	dpi            int
+	instance uintptr
+	hwnd     uintptr
+	overHwnd uintptr
+	hotkeyID int
+	dpi      int
 
 	mu            sync.Mutex
 	recording     bool
@@ -321,37 +329,52 @@ type App struct {
 	overlayPosted bool
 	lastResult    string
 
+	audioLevel atomic.Uint64 // math.Float64bits(level)，供任意线程写入
+
 	onStart      func()
 	onStop       func()
 	onTextUpdate func(string)
 
-	// 仅 UI 线程访问
+	// 仅 UI 线程访问：悬浮窗位置
 	overAnchor uintptr
 	overX      int32
 	overY      int32
 	overW      int32
 	overH      int32
 
-	// 复用的 GDI 资源与双缓冲（仅 UI 线程访问）
-	resourcesReady bool
-	nullPen        uintptr
-	brBg           uintptr
-	brBorder       uintptr
-	brDivider      uintptr
-	brAccent       [6]uintptr
-	brAccentDim    [6]uintptr
-	backDC         uintptr
-	backBmp        uintptr
-	backOldBmp     uintptr
-	backW          int32
-	backH          int32
+	// 字体与绘制资源（仅 UI 线程访问）
+	hwndFont       uintptr
+	hwndHintFont   uintptr
+	hwndStatusFont uintptr
+	hwndTimeFont   uintptr
+	measureDC      uintptr
+	layerDC        uintptr
+	layerBmp       uintptr
+	layerOldBmp    uintptr
+	layerBits      unsafe.Pointer
+	layerDCW       int32
+	layerDCH       int32
+	layerPix       []byte
+	updateWarned   bool
 
-	// 悬浮窗滚动/计时状态（仅 UI 线程访问）
+	// 布局与文字测量缓存（仅 UI 线程访问）
+	layoutCache      overlayLayout
+	layoutCacheValid bool
+	mainMaskText     string
+	mainMaskW        int32
+	mainMaskDpi      int
+	mainMask         *textMask
+	mainShadow       *textMask
+	smallMasks       map[string]*cachedMask
+
+	// 悬浮窗动画/滚动/计时状态（仅 UI 线程访问）
 	overVisible        bool
 	overLevel          OverlayLevel
-	dwmRounded         bool
-	scrollTimerOn      bool
-	clockTimerOn       bool
+	animTimerOn        bool
+	lastAnimTick       time.Time
+	animPhase          float64
+	levelSmooth        float64
+	barLevels          [5]float64
 	scrollText         string
 	scrollTextW        int32
 	scrollViewH        int32
@@ -360,6 +383,8 @@ type App struct {
 	scrollMetricsValid bool
 	scrollCur          float64
 	scrollTarget       float64
+	cardHCur           float64
+	cardHTarget        float64
 	recTiming          bool
 	recStart           time.Time
 	recEnd             time.Time
@@ -602,7 +627,14 @@ func (a *App) scale(v int32) int32 {
 	return int32(float64(v)*float64(a.dpi)/96.0 + 0.5)
 }
 
+func rgb(r, g, b byte) uintptr {
+	return uintptr(r) | uintptr(g)<<8 | uintptr(b)<<16
+}
+
 func (a *App) Run() error {
+	// Win32 窗口与消息队列绑定到创建它的 OS 线程，锁定防止 Go 调度器迁移导致消息循环卡死。
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	enableDPIAwareness()
 	a.dpi = systemDPI()
 
@@ -848,10 +880,20 @@ func (a *App) showTrayMenu() {
 	if menu == 0 {
 		return
 	}
-	appendMenuString(menu, MF_STRING, 1, "开始/停止录音 ("+hotkeyCfg.Key+")")
-	appendMenuString(menu, MF_STRING, 2, "复制上次结果")
+	const (
+		menuToggle   = 1
+		menuCopyLast = 2
+		menuSettings = 3
+		menuStatus   = 4
+		menuExit     = 5
+	)
+	appendMenuString(menu, MF_STRING, menuToggle, "开始/停止录音 ("+hotkeyCfg.Key+")")
+	appendMenuString(menu, MF_STRING, menuCopyLast, "复制上次结果")
 	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
-	appendMenuString(menu, MF_STRING, 3, "退出")
+	appendMenuString(menu, MF_STRING, menuSettings, "设置…")
+	appendMenuString(menu, MF_STRING, menuStatus, "状态/关于")
+	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
+	appendMenuString(menu, MF_STRING, menuExit, "退出")
 
 	var pt POINT
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -861,9 +903,9 @@ func (a *App) showTrayMenu() {
 	procPostMessageW.Call(a.hwnd, 0, 0, 0)
 
 	switch uint32(cmd) {
-	case 1:
+	case menuToggle:
 		a.handleToggle()
-	case 2:
+	case menuCopyLast:
 		a.mu.Lock()
 		text := a.lastResult
 		a.mu.Unlock()
@@ -872,7 +914,11 @@ func (a *App) showTrayMenu() {
 				log.Printf("[TRAY] copy last result failed: %v", err)
 			}
 		}
-	case 3:
+	case menuSettings:
+		a.showSettingsDialog()
+	case menuStatus:
+		a.showStatusDialog()
+	case menuExit:
 		procDestroyWindow.Call(a.hwnd)
 	}
 }
@@ -936,6 +982,28 @@ func (a *App) SetOverlayStatus(status string, level OverlayLevel) {
 	}
 }
 
+// SetOverlayAudioLevel 由音频线程持续写入当前 RMS 电平（0..1），
+// 悬浮窗按 30fps 的动画定时器读取并驱动左侧波形。
+func (a *App) SetOverlayAudioLevel(level float64) {
+	if math.IsNaN(level) || level < 0 {
+		level = 0
+	} else if level > 1 {
+		level = 1
+	}
+	a.audioLevel.Store(math.Float64bits(level))
+}
+
+func (a *App) currentAudioLevel() float64 {
+	v := math.Float64frombits(a.audioLevel.Load())
+	if math.IsNaN(v) || v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
 func (a *App) HideOverlay() {
 	a.mu.Lock()
 	a.overlay.Visible = false
@@ -962,857 +1030,7 @@ func (a *App) SetLastResult(text string) {
 	a.mu.Unlock()
 }
 
-func (a *App) handleOverlayUpdate() {
-	a.mu.Lock()
-	a.overlayPosted = false
-	st := a.overlay
-	a.mu.Unlock()
-
-	if a.overHwnd == 0 {
-		return
-	}
-	if !st.Visible {
-		procShowWindow.Call(a.overHwnd, SW_HIDE)
-		a.resetOverlayRuntime()
-		return
-	}
-
-	wasVisible := a.overVisible
-	a.positionOverlay(st.Anchor)
-	procShowWindow.Call(a.overHwnd, SW_SHOW)
-	procSetWindowPos.Call(a.overHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)
-	a.overVisible = true
-
-	prevLevel := a.overLevel
-	if !wasVisible {
-		prevLevel = OverlayLevel(-1)
-		a.recTiming = false
-		a.recStart = time.Time{}
-		a.recEnd = time.Time{}
-		a.lastDurationSec = -1
-	}
-	if st.Level != prevLevel {
-		now := time.Now()
-		switch st.Level {
-		case OverlayRecording:
-			a.recTiming = true
-			a.recStart = now
-			a.recEnd = time.Time{}
-			a.lastDurationSec = -1
-		case OverlayWorking:
-			if prevLevel == OverlayRecording && a.recTiming {
-				a.recEnd = now
-			} else {
-				a.recTiming = false
-				a.recStart = time.Time{}
-				a.recEnd = time.Time{}
-			}
-		default:
-			a.recTiming = false
-			a.recStart = time.Time{}
-			a.recEnd = time.Time{}
-			a.lastDurationSec = -1
-		}
-		a.overLevel = st.Level
-	}
-	if a.recTiming && st.Level == OverlayRecording {
-		a.ensureClockTimer()
-	} else {
-		a.stopClockTimer()
-	}
-
-	a.updateOverlayScroll(st.Text, !wasVisible)
-	procInvalidateRect.Call(a.overHwnd, 0, 0)
-}
-
-func (a *App) resetOverlayRuntime() {
-	a.stopScrollTimer()
-	a.stopClockTimer()
-	a.overVisible = false
-	a.overLevel = OverlayPreparing
-	a.recTiming = false
-	a.recStart = time.Time{}
-	a.recEnd = time.Time{}
-	a.lastDurationSec = -1
-	a.scrollCur = 0
-	a.scrollTarget = 0
-	a.scrollMetricsValid = false
-}
-
-func (a *App) ensureScrollTimer() {
-	if a.overHwnd == 0 || a.scrollTimerOn {
-		return
-	}
-	id, _, _ := procSetTimer.Call(a.overHwnd, timerIDScroll, scrollTimerMs, 0)
-	if id != 0 {
-		a.scrollTimerOn = true
-	}
-}
-
-func (a *App) stopScrollTimer() {
-	if a.scrollTimerOn && a.overHwnd != 0 {
-		procKillTimer.Call(a.overHwnd, timerIDScroll)
-	}
-	a.scrollTimerOn = false
-}
-
-func (a *App) ensureClockTimer() {
-	if a.overHwnd == 0 || a.clockTimerOn {
-		return
-	}
-	id, _, _ := procSetTimer.Call(a.overHwnd, timerIDClock, clockTimerMs, 0)
-	if id != 0 {
-		a.clockTimerOn = true
-	}
-}
-
-func (a *App) stopClockTimer() {
-	if a.clockTimerOn && a.overHwnd != 0 {
-		procKillTimer.Call(a.overHwnd, timerIDClock)
-	}
-	a.clockTimerOn = false
-}
-
-func (a *App) tickScroll(hwnd uintptr) {
-	if !a.overVisible {
-		a.stopScrollTimer()
-		return
-	}
-	diff := a.scrollTarget - a.scrollCur
-	if math.Abs(diff) <= 0.5 {
-		a.scrollCur = a.scrollTarget
-		a.stopScrollTimer()
-	} else {
-		step := diff * 0.22
-		if math.Abs(step) < 0.35 {
-			step = math.Copysign(0.35, diff)
-		}
-		a.scrollCur += step
-		if math.Abs(a.scrollTarget-a.scrollCur) <= 0.4 {
-			a.scrollCur = a.scrollTarget
-			a.stopScrollTimer()
-		}
-	}
-	procInvalidateRect.Call(hwnd, 0, 0)
-}
-
-func (a *App) tickClock(hwnd uintptr) {
-	if !a.overVisible || !a.recTiming || a.overLevel != OverlayRecording {
-		a.stopClockTimer()
-		return
-	}
-	sec := int(time.Since(a.recStart) / time.Second)
-	if sec < 0 {
-		sec = 0
-	}
-	if sec != a.lastDurationSec {
-		a.lastDurationSec = sec
-		procInvalidateRect.Call(hwnd, 0, 0)
-	}
-}
-
-func (a *App) recreateFonts() {
-	if a.hwndFont != 0 {
-		procDeleteObject.Call(a.hwndFont)
-		a.hwndFont = 0
-	}
-	if a.hwndStatusFont != 0 {
-		procDeleteObject.Call(a.hwndStatusFont)
-		a.hwndStatusFont = 0
-	}
-	if a.hwndTimeFont != 0 {
-		procDeleteObject.Call(a.hwndTimeFont)
-		a.hwndTimeFont = 0
-	}
-	name := utf16Ptr("Microsoft YaHei UI")
-	statusH := -a.scale(17)
-	textH := -a.scale(21)
-	timeH := -a.scale(15)
-	// 14 args: height,width,escapement,orientation,weight,italic,underline,strikeout,charset,outprec,clipprec,quality,pitch,face
-	f, _, _ := procCreateFontW.Call(uintptr(statusH), 0, 0, 0, 600, 0, 0, 0, 134, 0, 0, 5, 0, uintptr(unsafe.Pointer(name)))
-	if f != 0 {
-		a.hwndStatusFont = f
-	}
-	f2, _, _ := procCreateFontW.Call(uintptr(textH), 0, 0, 0, 500, 0, 0, 0, 134, 0, 0, 5, 0, uintptr(unsafe.Pointer(name)))
-	if f2 != 0 {
-		a.hwndFont = f2
-	}
-	mono := utf16Ptr("Consolas")
-	f3, _, _ := procCreateFontW.Call(uintptr(timeH), 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, uintptr(unsafe.Pointer(mono)))
-	if f3 != 0 {
-		a.hwndTimeFont = f3
-	}
-}
-
-func (a *App) ensureOverlayWindow() {
-	if a.overHwnd != 0 {
-		return
-	}
-	a.ensureGDIResources()
-	a.recreateFonts()
-
-	lay := a.overlayLayout()
-	exStyle := uintptr(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT)
-	cls := utf16Ptr("DoubaoIMEOverlay")
-	hwnd, _, _ := procCreateWindowExW.Call(
-		exStyle,
-		uintptr(unsafe.Pointer(cls)),
-		0,
-		uintptr(WS_POPUP),
-		0, 0, uintptr(lay.winW), uintptr(lay.winH),
-		0, 0, a.instance, 0)
-	if hwnd == 0 {
-		log.Printf("[OVERLAY] CreateWindowEx failed")
-		return
-	}
-	a.overHwnd = hwnd
-	procSetLayeredWindowAttr.Call(hwnd, 0, 0xFA, 0x00000002) // LWA_ALPHA
-	a.applyWindowShape()
-}
-
-func (a *App) positionOverlay(anchor uintptr) {
-	if a.overHwnd == 0 {
-		return
-	}
-	lay := a.overlayLayout()
-	winW := lay.winW
-	winH := lay.winH
-
-	var work RECT
-	var mon uintptr
-	if anchor != 0 {
-		mon, _, _ = procMonitorFromWindow.Call(anchor, MONITOR_DEFAULTTONEAREST)
-	} else {
-		mon, _, _ = procMonitorFromWindow.Call(0, MONITOR_DEFAULTTOPRIMARY)
-	}
-	if mon != 0 {
-		var mi MONITORINFO
-		mi.CbSize = uint32(unsafe.Sizeof(mi))
-		if ok, _, _ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
-			work = mi.RcWork
-		}
-	}
-	if work.Right <= work.Left || work.Bottom <= work.Top {
-		sw := getSystemMetrics(0)
-		sh := getSystemMetrics(1)
-		work = RECT{0, 0, int32(sw), int32(sh)}
-	}
-
-	x := work.Left + (work.Right-work.Left-winW)/2
-	y := work.Bottom - winH - a.scale(56)
-	if y < work.Top+a.scale(8) {
-		y = work.Top + a.scale(8)
-	}
-	if a.overW == winW && a.overH == winH && a.overX == x && a.overY == y && a.overAnchor == anchor {
-		return
-	}
-	procSetWindowPos.Call(a.overHwnd, HWND_TOPMOST, uintptr(x), uintptr(y), uintptr(winW), uintptr(winH), SWP_NOACTIVATE)
-	a.overAnchor = anchor
-	a.overX, a.overY, a.overW, a.overH = x, y, winW, winH
-}
-
-func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	switch msg {
-	case WM_PAINT:
-		var ps PAINTSTRUCT
-		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-		if hdc == 0 {
-			return 0
-		}
-		a.drawOverlay(hdc, hwnd)
-		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-		return 0
-	case WM_ERASEBKGND:
-		return 1
-	case WM_NCHITTEST:
-		return ^uintptr(0) // HTTRANSPARENT
-	case WM_TIMER:
-		switch wParam {
-		case timerIDScroll:
-			a.tickScroll(hwnd)
-		case timerIDClock:
-			a.tickClock(hwnd)
-		}
-		return 0
-	case WM_DPICHANGED:
-		dpi := int(wParam & 0xffff)
-		if dpi >= 96 {
-			a.dpi = dpi
-			a.recreateFonts()
-			a.scrollMetricsValid = false
-			anchor := a.overAnchor
-			a.overAnchor = 0 // 强制重新定位/缩放
-			a.positionOverlay(anchor)
-			a.applyWindowShape()
-			if a.overVisible {
-				a.mu.Lock()
-				st := a.overlay
-				a.mu.Unlock()
-				if st.Visible {
-					a.updateOverlayScroll(st.Text, false)
-				}
-			} else {
-				a.stopScrollTimer()
-			}
-			procInvalidateRect.Call(hwnd, 0, 0)
-		}
-		return 0
-	case WM_DESTROY:
-		a.stopScrollTimer()
-		a.stopClockTimer()
-		a.overVisible = false
-		return 0
-	}
-	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
-	return ret
-}
-
-func rgb(r, g, b byte) uintptr {
-	return uintptr(r) | uintptr(g)<<8 | uintptr(b)<<16
-}
-
-func mixColor(c1, c2 uintptr, t float64) uintptr {
-	r := uintptr(math.Round(float64(c1&0xFF)*t + float64(c2&0xFF)*(1-t)))
-	g := uintptr(math.Round(float64((c1>>8)&0xFF)*t + float64((c2>>8)&0xFF)*(1-t)))
-	b := uintptr(math.Round(float64((c1>>16)&0xFF)*t + float64((c2>>16)&0xFF)*(1-t)))
-	return r | g<<8 | b<<16
-}
-
-func levelIndex(level OverlayLevel) int {
-	if level < OverlayPreparing || level > OverlayError {
-		return int(OverlayPreparing)
-	}
-	return int(level)
-}
-
-func levelColor(level OverlayLevel) uintptr {
-	// COLORREF = 0x00BBGGRR
-	switch level {
-	case OverlayPreparing:
-		return rgb(158, 140, 255) // #9E8CFF 紫
-	case OverlayRecording:
-		return rgb(255, 107, 107) // #FF6B6B 珊瑚红
-	case OverlayWorking:
-		return rgb(90, 169, 255) // #5AA9FF 蓝
-	case OverlaySuccess:
-		return rgb(61, 220, 151) // #3DDC97 绿
-	case OverlayWarning:
-		return rgb(255, 176, 32) // #FFB020 琥珀
-	case OverlayError:
-		return rgb(255, 59, 92) // #FF3B5C 玫红
-	default:
-		return rgb(158, 140, 255)
-	}
-}
-
-func drawTextUnits(hdc uintptr, text string, r RECT, flags uintptr) RECT {
-	if hdc == 0 || text == "" {
-		return r
-	}
-	u := utf16Units(text)
-	if len(u) == 0 {
-		return r
-	}
-	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)), uintptr(unsafe.Pointer(&r)), flags)
-	return r
-}
-
-func fillRectBrush(hdc uintptr, r RECT, brush uintptr) {
-	if hdc == 0 || brush == 0 || r.Right <= r.Left || r.Bottom <= r.Top {
-		return
-	}
-	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&r)), brush)
-}
-
-func fillEllipseBrush(hdc uintptr, cx, cy, d int32, brush, nullPen uintptr) {
-	if hdc == 0 || brush == 0 || d <= 0 {
-		return
-	}
-	r := RECT{Left: cx - d/2, Top: cy - d/2, Right: cx - d/2 + d, Bottom: cy - d/2 + d}
-	oldBrush, _, _ := procSelectObject.Call(hdc, brush)
-	var oldPen uintptr
-	if nullPen != 0 {
-		oldPen, _, _ = procSelectObject.Call(hdc, nullPen)
-	}
-	procEllipse.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
-	if oldBrush != 0 {
-		procSelectObject.Call(hdc, oldBrush)
-	}
-	if oldPen != 0 {
-		procSelectObject.Call(hdc, oldPen)
-	}
-}
-
-type overlayLayout struct {
-	winW       int32
-	winH       int32
-	padX       int32
-	accentH    int32
-	headerTop  int32
-	headerH    int32
-	dotCX      int32
-	dotCY      int32
-	dotOuterD  int32
-	dotInnerD  int32
-	statusRect RECT
-	timeRect   RECT
-	dividerY   int32
-	textRect   RECT
-}
-
-func (a *App) overlayLayout() overlayLayout {
-	winW := a.scale(480)
-	winH := a.scale(166)
-	padX := a.scale(22)
-	accentH := a.scale(3)
-	if accentH < 1 {
-		accentH = 1
-	}
-	headerTop := accentH + a.scale(10)
-	headerH := a.scale(27)
-	dotOuterD := a.scale(16)
-	if dotOuterD < 6 {
-		dotOuterD = 6
-	}
-	dotInnerD := a.scale(8)
-	if dotInnerD < 3 {
-		dotInnerD = 3
-	}
-	timeW := a.scale(64)
-	statusLeft := padX + dotOuterD + a.scale(10)
-	statusRight := winW - padX - timeW - a.scale(8)
-	headerBottom := headerTop + headerH
-	statusRect := RECT{Left: statusLeft, Top: headerTop, Right: statusRight, Bottom: headerBottom}
-	timeRect := RECT{Left: statusRight + a.scale(8), Top: headerTop, Right: winW - padX, Bottom: headerBottom}
-	dividerY := headerBottom + a.scale(6)
-	textTop := dividerY + a.scale(9)
-	textBottom := winH - a.scale(16)
-	if textBottom < textTop {
-		textBottom = textTop
-	}
-	return overlayLayout{
-		winW:       winW,
-		winH:       winH,
-		padX:       padX,
-		accentH:    accentH,
-		headerTop:  headerTop,
-		headerH:    headerH,
-		dotCX:      padX + dotOuterD/2,
-		dotCY:      headerTop + headerH/2,
-		dotOuterD:  dotOuterD,
-		dotInnerD:  dotInnerD,
-		statusRect: statusRect,
-		timeRect:   timeRect,
-		dividerY:   dividerY,
-		textRect:   RECT{Left: padX, Top: textTop, Right: winW - padX, Bottom: textBottom},
-	}
-}
-
-func (a *App) ensureGDIResources() {
-	if a.resourcesReady {
-		return
-	}
-	a.resourcesReady = true
-	bg := rgb(24, 27, 37) // #181B25
-	a.brBg, _, _ = procCreateSolidBrush.Call(bg)
-	a.brBorder, _, _ = procCreateSolidBrush.Call(rgb(52, 59, 82))  // #343B52
-	a.brDivider, _, _ = procCreateSolidBrush.Call(rgb(42, 48, 66)) // #2A3042
-	for i := 0; i < 6; i++ {
-		accent := levelColor(OverlayLevel(i))
-		a.brAccent[i], _, _ = procCreateSolidBrush.Call(accent)
-		a.brAccentDim[i], _, _ = procCreateSolidBrush.Call(mixColor(accent, bg, 0.29))
-	}
-	a.nullPen, _, _ = procGetStockObject.Call(NULL_PEN)
-}
-
-func (a *App) releaseBackBuffer() {
-	if a.backDC != 0 {
-		if a.backOldBmp != 0 {
-			procSelectObject.Call(a.backDC, a.backOldBmp)
-			a.backOldBmp = 0
-		}
-		if a.backBmp != 0 {
-			procDeleteObject.Call(a.backBmp)
-			a.backBmp = 0
-		}
-		procDeleteDC.Call(a.backDC)
-		a.backDC = 0
-	}
-	a.backW = 0
-	a.backH = 0
-}
-
-func (a *App) releaseGDIResources() {
-	a.releaseBackBuffer()
-	if a.brBg != 0 {
-		procDeleteObject.Call(a.brBg)
-		a.brBg = 0
-	}
-	if a.brBorder != 0 {
-		procDeleteObject.Call(a.brBorder)
-		a.brBorder = 0
-	}
-	if a.brDivider != 0 {
-		procDeleteObject.Call(a.brDivider)
-		a.brDivider = 0
-	}
-	for i := 0; i < 6; i++ {
-		if a.brAccent[i] != 0 {
-			procDeleteObject.Call(a.brAccent[i])
-			a.brAccent[i] = 0
-		}
-		if a.brAccentDim[i] != 0 {
-			procDeleteObject.Call(a.brAccentDim[i])
-			a.brAccentDim[i] = 0
-		}
-	}
-	a.nullPen = 0
-	a.resourcesReady = false
-}
-
-func (a *App) applyWindowShape() {
-	if a.overHwnd == 0 {
-		return
-	}
-	if procDwmSetWindowAttribute.Find() == nil {
-		var pref int32 = DWMWCP_ROUND
-		hr, _, _ := procDwmSetWindowAttribute.Call(
-			a.overHwnd,
-			DWMWA_WINDOW_CORNER_PREFERENCE,
-			uintptr(unsafe.Pointer(&pref)),
-			4,
-		)
-		if int32(hr) == 0 {
-			a.dwmRounded = true
-			return
-		}
-	}
-	// 旧系统兜底：圆角窗口区域裁剪
-	a.dwmRounded = false
-	lay := a.overlayLayout()
-	diam := a.scale(32)
-	if diam < 4 {
-		diam = 4
-	}
-	rgn, _, _ := procCreateRoundRectRgn.Call(
-		0, 0,
-		uintptr(lay.winW+1), uintptr(lay.winH+1),
-		uintptr(diam), uintptr(diam),
-	)
-	if rgn != 0 {
-		r, _, _ := procSetWindowRgn.Call(a.overHwnd, rgn, 1)
-		if r == 0 {
-			procDeleteObject.Call(rgn)
-		}
-	}
-}
-
-func (a *App) measureOverlayText(hdc uintptr, text string, lay overlayLayout) int32 {
-	if text == "" || hdc == 0 || a.hwndFont == 0 {
-		return 0
-	}
-	w := lay.textRect.Right - lay.textRect.Left
-	if w <= 0 {
-		return 0
-	}
-	u := utf16Units(text)
-	if len(u) == 0 {
-		return 0
-	}
-	old, _, _ := procSelectObject.Call(hdc, a.hwndFont)
-	r := RECT{Left: 0, Top: 0, Right: w, Bottom: 0}
-	procDrawTextW.Call(
-		hdc,
-		uintptr(unsafe.Pointer(&u[0])),
-		uintptr(len(u)),
-		uintptr(unsafe.Pointer(&r)),
-		DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX,
-	)
-	procSelectObject.Call(hdc, old)
-	if r.Bottom < 0 {
-		return 0
-	}
-	return r.Bottom - r.Top
-}
-
-func (a *App) textMetricsCurrent(text string) bool {
-	if !a.scrollMetricsValid {
-		return false
-	}
-	lay := a.overlayLayout()
-	w := lay.textRect.Right - lay.textRect.Left
-	viewH := lay.textRect.Bottom - lay.textRect.Top
-	return a.scrollText == text && a.scrollTextW == w && a.scrollViewH == viewH && a.scrollTextDpi == a.dpi
-}
-
-func (a *App) ensureTextMetricsWithDC(hdc uintptr, text string) {
-	if a.textMetricsCurrent(text) {
-		return
-	}
-	lay := a.overlayLayout()
-	contentH := a.measureOverlayText(hdc, text, lay)
-	a.scrollText = text
-	a.scrollTextW = lay.textRect.Right - lay.textRect.Left
-	a.scrollViewH = lay.textRect.Bottom - lay.textRect.Top
-	a.scrollTextDpi = a.dpi
-	a.scrollContentH = contentH
-	a.scrollMetricsValid = true
-	// 内容变化后，滚动目标由 updateOverlayScroll 统一更新。
-}
-
-func (a *App) ensureTextMetrics(text string) {
-	if a.textMetricsCurrent(text) {
-		return
-	}
-	hdc, _, _ := procGetDC.Call(a.overHwnd)
-	if hdc == 0 {
-		return
-	}
-	a.ensureTextMetricsWithDC(hdc, text)
-	procReleaseDC.Call(a.overHwnd, hdc)
-}
-
-func (a *App) updateOverlayScroll(text string, reset bool) {
-	a.ensureTextMetrics(text)
-	lay := a.overlayLayout()
-	viewH := lay.textRect.Bottom - lay.textRect.Top
-	maxScroll := float64(a.scrollContentH - viewH)
-	if maxScroll < 0 {
-		maxScroll = 0
-	}
-	if reset {
-		// 新出现的悬浮窗直接对齐到目标（通常是尾部），避免从上一轮状态跳变。
-		a.scrollCur = maxScroll
-		a.scrollTarget = maxScroll
-	} else if maxScroll <= 0 {
-		a.scrollCur = 0
-		a.scrollTarget = 0
-	} else {
-		if a.scrollCur > maxScroll {
-			a.scrollCur = maxScroll
-		}
-		a.scrollTarget = maxScroll
-	}
-	if a.overVisible && maxScroll > 0 && math.Abs(a.scrollTarget-a.scrollCur) > 0.5 {
-		a.ensureScrollTimer()
-	} else {
-		if maxScroll <= 0 {
-			a.scrollCur = 0
-			a.scrollTarget = 0
-		} else if math.Abs(a.scrollTarget-a.scrollCur) <= 0.5 {
-			a.scrollCur = a.scrollTarget
-		}
-		a.stopScrollTimer()
-	}
-}
-
-func formatDuration(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	total := int64(d / time.Second)
-	return fmt.Sprintf("%02d:%02d", total/60, total%60)
-}
-
-func (a *App) durationSeconds(level OverlayLevel) (int, bool) {
-	if !a.recTiming {
-		return 0, false
-	}
-	if level == OverlayRecording {
-		sec := int(time.Since(a.recStart) / time.Second)
-		if sec < 0 {
-			sec = 0
-		}
-		return sec, true
-	}
-	if level == OverlayWorking {
-		end := a.recEnd
-		if end.IsZero() {
-			end = time.Now()
-		}
-		sec := int(end.Sub(a.recStart) / time.Second)
-		if sec < 0 {
-			sec = 0
-		}
-		return sec, true
-	}
-	return 0, false
-}
-
-func (a *App) ensureBackBuffer(hdc uintptr, w, h int32) uintptr {
-	if hdc == 0 || w <= 0 || h <= 0 {
-		return 0
-	}
-	if a.backDC == 0 {
-		a.backDC, _, _ = procCreateCompatibleDC.Call(hdc)
-		if a.backDC == 0 {
-			return 0
-		}
-	}
-	if a.backBmp == 0 || a.backW != w || a.backH != h {
-		if a.backBmp != 0 {
-			if a.backOldBmp != 0 {
-				procSelectObject.Call(a.backDC, a.backOldBmp)
-				a.backOldBmp = 0
-			}
-			procDeleteObject.Call(a.backBmp)
-			a.backBmp = 0
-		}
-		bmp, _, _ := procCreateCompatibleBmp.Call(hdc, uintptr(w), uintptr(h))
-		if bmp == 0 {
-			return 0
-		}
-		old, _, _ := procSelectObject.Call(a.backDC, bmp)
-		a.backBmp = bmp
-		a.backOldBmp = old
-		a.backW = w
-		a.backH = h
-	}
-	return a.backDC
-}
-
-func (a *App) drawOverlay(hdc, hwnd uintptr) {
-	var rect RECT
-	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rect)))
-
-	a.mu.Lock()
-	st := a.overlay
-	a.mu.Unlock()
-
-	w := rect.Right - rect.Left
-	h := rect.Bottom - rect.Top
-	if w <= 0 || h <= 0 {
-		return
-	}
-	memDC := a.ensureBackBuffer(hdc, w, h)
-	if memDC == 0 {
-		a.paintOverlay(hdc, rect, st)
-		return
-	}
-	a.paintOverlay(memDC, rect, st)
-	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, SRCCOPY)
-}
-
-func (a *App) paintOverlay(hdc uintptr, rect RECT, st OverlayState) {
-	if hdc == 0 {
-		return
-	}
-	a.ensureGDIResources()
-	idx := levelIndex(st.Level)
-	accent := levelColor(st.Level)
-	accentBrush := a.brAccent[idx]
-	dimBrush := a.brAccentDim[idx]
-	lay := a.overlayLayout()
-	w := rect.Right - rect.Left
-
-	// 卡片底色
-	fillRectBrush(hdc, rect, a.brBg)
-
-	// 细边框
-	bw := a.scale(1)
-	if bw < 1 {
-		bw = 1
-	}
-	fillRectBrush(hdc, RECT{rect.Left, rect.Top, rect.Right, rect.Top + bw}, a.brBorder)
-	fillRectBrush(hdc, RECT{rect.Left, rect.Bottom - bw, rect.Right, rect.Bottom}, a.brBorder)
-	fillRectBrush(hdc, RECT{rect.Left, rect.Top, rect.Left + bw, rect.Bottom}, a.brBorder)
-	fillRectBrush(hdc, RECT{rect.Right - bw, rect.Top, rect.Right, rect.Bottom}, a.brBorder)
-
-	// 顶部状态色条
-	fillRectBrush(hdc, RECT{rect.Left, rect.Top, rect.Right, rect.Top + lay.accentH}, accentBrush)
-
-	procSetBkMode.Call(hdc, TRANSPARENT)
-
-	// 状态点（外圈柔光 + 内圈强调色）
-	if a.nullPen != 0 {
-		fillEllipseBrush(hdc, lay.dotCX, lay.dotCY, lay.dotOuterD, dimBrush, a.nullPen)
-		fillEllipseBrush(hdc, lay.dotCX, lay.dotCY, lay.dotInnerD, accentBrush, a.nullPen)
-	}
-
-	// 状态文字
-	status := st.Status
-	if status == "" {
-		status = "豆包语音输入"
-	}
-	if a.hwndStatusFont != 0 {
-		old, _, _ := procSelectObject.Call(hdc, a.hwndStatusFont)
-		procSetTextColor.Call(hdc, accent)
-		drawTextUnits(hdc, status, lay.statusRect, DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
-		procSelectObject.Call(hdc, old)
-	}
-
-	// 录音时长
-	if sec, ok := a.durationSeconds(st.Level); ok && a.hwndTimeFont != 0 {
-		old, _, _ := procSelectObject.Call(hdc, a.hwndTimeFont)
-		procSetTextColor.Call(hdc, rgb(154, 163, 186))
-		drawTextUnits(hdc, formatDuration(time.Duration(sec)*time.Second), lay.timeRect,
-			DT_RIGHT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
-		procSelectObject.Call(hdc, old)
-	}
-
-	// 分隔线
-	divH := a.scale(1)
-	if divH < 1 {
-		divH = 1
-	}
-	fillRectBrush(hdc, RECT{lay.padX, lay.dividerY, w - lay.padX, lay.dividerY + divH}, a.brDivider)
-
-	// 正文：自动换行 + 超出可视区时平滑向上滚动（始终跟随尾部）
-	if st.Text != "" && a.hwndFont != 0 {
-		a.ensureTextMetricsWithDC(hdc, st.Text)
-		textRect := lay.textRect
-		if textRect.Right > w-lay.padX {
-			textRect.Right = w - lay.padX
-		}
-		offset := int32(math.Round(a.scrollCur))
-		if offset < 0 {
-			offset = 0
-		}
-		saved, _, _ := procSaveDC.Call(hdc)
-		if saved != 0 {
-			procIntersectClipRect.Call(
-				hdc,
-				uintptr(textRect.Left), uintptr(textRect.Top),
-				uintptr(textRect.Right), uintptr(textRect.Bottom),
-			)
-		}
-		old, _, _ := procSelectObject.Call(hdc, a.hwndFont)
-		procSetTextColor.Call(hdc, rgb(238, 240, 247)) // #EEF0F7
-		drawRect := RECT{
-			Left:   textRect.Left,
-			Top:    textRect.Top - offset,
-			Right:  textRect.Right,
-			Bottom: textRect.Top - offset + a.scrollContentH + a.scale(4),
-		}
-		drawTextUnits(hdc, st.Text, drawRect, DT_LEFT|DT_WORDBREAK|DT_NOPREFIX)
-		procSelectObject.Call(hdc, old)
-		if saved != 0 {
-			procRestoreDC.Call(hdc, ^uintptr(0))
-		}
-	}
-}
-
-func (a *App) cleanupUI() {
-	a.stopScrollTimer()
-	a.stopClockTimer()
-	if a.overHwnd != 0 {
-		procDestroyWindow.Call(a.overHwnd)
-		a.overHwnd = 0
-	}
-	if a.hwndFont != 0 {
-		procDeleteObject.Call(a.hwndFont)
-		a.hwndFont = 0
-	}
-	if a.hwndStatusFont != 0 {
-		procDeleteObject.Call(a.hwndStatusFont)
-		a.hwndStatusFont = 0
-	}
-	if a.hwndTimeFont != 0 {
-		procDeleteObject.Call(a.hwndTimeFont)
-		a.hwndTimeFont = 0
-	}
-	a.releaseGDIResources()
-}
+// ---- Overlay runtime (implemented in overlay.go / overlay_render.go) ----
 
 func GetForegroundWindow() uintptr {
 	h, _, _ := procGetForegroundWindow.Call()
@@ -1859,10 +1077,64 @@ func readClipboardText(hData uintptr) (string, bool) {
 	return string(utf16.Decode(u)), true
 }
 
+const (
+	clipboardMaxFormatBytes = 32 << 20
+	clipboardMaxTotalBytes  = 64 << 20
+)
+
+type clipboardFormatData struct {
+	format uint32
+	data   []byte
+}
+
 type clipboardSnapshot struct {
-	hadData    bool
-	savedText  string
-	hadTextFmt bool
+	hadData bool
+	formats []clipboardFormatData
+}
+
+func isGdiClipboardFormat(format uint32) bool {
+	switch format {
+	case 2, 3, 9, 14, 0x0080, 0x0082, 0x0083, 0x008E:
+		// CF_BITMAP / CF_METAFILEPICT / CF_PALETTE / CF_ENHMETAFILE 等非 HGLOBAL 句柄格式
+		return true
+	}
+	return false
+}
+
+func dupGlobalBytes(hData uintptr, maxBytes uintptr) ([]byte, bool) {
+	if hData == 0 {
+		return nil, false
+	}
+	size, _, _ := procGlobalSize.Call(hData)
+	if size == 0 || size > maxBytes {
+		return nil, false
+	}
+	ptr, _, _ := procGlobalLock.Call(hData)
+	if ptr == 0 {
+		return nil, false
+	}
+	defer procGlobalUnlock.Call(hData)
+	out := make([]byte, int(size))
+	copy(out, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(size)))
+	return out, true
+}
+
+func allocGlobalBytes(data []byte) (uintptr, error) {
+	if len(data) == 0 {
+		return 0, fmt.Errorf("empty global block")
+	}
+	hMem, _, _ := procGlobalAlloc.Call(GMEM_MOVEABLE|GMEM_ZEROINIT, uintptr(len(data)))
+	if hMem == 0 {
+		return 0, fmt.Errorf("GlobalAlloc failed")
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		procGlobalFree.Call(hMem)
+		return 0, fmt.Errorf("GlobalLock failed")
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(data)), data)
+	procGlobalUnlock.Call(hMem)
+	return hMem, nil
 }
 
 func readClipboardSnapshot() (clipboardSnapshot, error) {
@@ -1873,30 +1145,62 @@ func readClipboardSnapshot() (clipboardSnapshot, error) {
 	defer procCloseClipboard.Call()
 
 	snap.hadData = true
+	var total uintptr
 	for f, _, _ := procEnumClipboardFormats.Call(0); f != 0; f, _, _ = procEnumClipboardFormats.Call(f) {
-		switch uint32(f) {
-		case CF_UNICODETEXT:
-			snap.hadTextFmt = true
-		case 1, 7, 16: // CF_TEXT, CF_OEMTEXT, CF_LOCALE 视为文本相关
-		default:
-			// 含图片、文件、HTML/RTF 等格式时不破坏原剪贴板
+		format := uint32(f)
+		if isGdiClipboardFormat(format) {
 			return snap, errClipboardUnsupported
 		}
+		hData, _, _ := procGetClipboardData.Call(f)
+		if hData == 0 {
+			return snap, errClipboardUnsupported
+		}
+		size, _, _ := procGlobalSize.Call(hData)
+		if size == 0 || size > clipboardMaxFormatBytes {
+			return snap, errClipboardUnsupported
+		}
+		total += size
+		if total > clipboardMaxTotalBytes {
+			return snap, errClipboardUnsupported
+		}
+		data, ok := dupGlobalBytes(hData, clipboardMaxFormatBytes)
+		if !ok {
+			return snap, errClipboardUnsupported
+		}
+		snap.formats = append(snap.formats, clipboardFormatData{format: format, data: data})
 	}
-	if !snap.hadTextFmt {
-		// 空剪贴板可以直接使用，无需回退到逐字符输入
-		return snap, nil
-	}
-	hData, _, _ := procGetClipboardData.Call(CF_UNICODETEXT)
-	if hData == 0 {
-		return snap, errClipboardUnsupported
-	}
-	text, ok := readClipboardText(hData)
-	if !ok {
-		return snap, errClipboardUnsupported
-	}
-	snap.savedText = text
 	return snap, nil
+}
+
+func freeGlobalHandles(handles []uintptr) {
+	for _, h := range handles {
+		if h != 0 {
+			procGlobalFree.Call(h)
+		}
+	}
+}
+
+func writeClipboardFormatsLocked(formats []clipboardFormatData) error {
+	handles := make([]uintptr, len(formats))
+	for i, f := range formats {
+		h, err := allocGlobalBytes(f.data)
+		if err != nil {
+			freeGlobalHandles(handles[:i])
+			return err
+		}
+		handles[i] = h
+	}
+	if r, _, _ := procEmptyClipboard.Call(); r == 0 {
+		freeGlobalHandles(handles)
+		return fmt.Errorf("EmptyClipboard failed")
+	}
+	for i, f := range formats {
+		if r, _, _ := procSetClipboardData.Call(uintptr(f.format), handles[i]); r == 0 {
+			freeGlobalHandles(handles[i:])
+			return fmt.Errorf("SetClipboardData failed (format=%d)", f.format)
+		}
+	}
+	return nil
 }
 
 func writeClipboardTextLocked(text string) error {
@@ -1904,21 +1208,13 @@ func writeClipboardTextLocked(text string) error {
 	if len(u) == 0 {
 		return nil
 	}
-	bufSize := len(u) * 2
-	hMem, _, _ := procGlobalAlloc.Call(GMEM_MOVEABLE|GMEM_ZEROINIT, uintptr(bufSize))
-	if hMem == 0 {
-		return fmt.Errorf("GlobalAlloc failed")
+	data := make([]byte, len(u)*2)
+	src := unsafe.Slice((*byte)(unsafe.Pointer(&u[0])), len(data))
+	copy(data, src)
+	hMem, err := allocGlobalBytes(data)
+	if err != nil {
+		return err
 	}
-	ptr, _, _ := procGlobalLock.Call(hMem)
-	if ptr == 0 {
-		procGlobalFree.Call(hMem)
-		return fmt.Errorf("GlobalLock failed")
-	}
-	src := unsafe.Slice((*byte)(unsafe.Pointer(&u[0])), bufSize)
-	dst := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), bufSize)
-	copy(dst, src)
-	procGlobalUnlock.Call(hMem)
-
 	if r, _, _ := procEmptyClipboard.Call(); r == 0 {
 		procGlobalFree.Call(hMem)
 		return fmt.Errorf("EmptyClipboard failed")
@@ -1961,10 +1257,12 @@ func restoreClipboard(snap clipboardSnapshot, seq uintptr) {
 		return
 	}
 	defer procCloseClipboard.Call()
-	if snap.savedText != "" {
-		_ = writeClipboardTextLocked(snap.savedText)
-	} else {
+	if len(snap.formats) == 0 {
 		procEmptyClipboard.Call()
+		return
+	}
+	if err := writeClipboardFormatsLocked(snap.formats); err != nil {
+		log.Printf("[CLIP] restore clipboard failed: %v", err)
 	}
 }
 

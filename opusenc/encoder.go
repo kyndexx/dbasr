@@ -33,6 +33,8 @@ const (
 	OPUS_APPLICATION_VOIP       = 2048
 	OPUS_APPLICATION_AUDIO      = 2049
 	OPUS_APPLICATION_RESTRICTED = 2051
+
+	maxEncodedBytes = 4000
 )
 
 type Application int
@@ -64,7 +66,7 @@ func NewEncoder(sampleRate, channels int, app Application) (*Encoder, error) {
 	if ptr == 0 || errCode != OPUS_OK {
 		return nil, fmt.Errorf("opus_encoder_create failed: errCode=%d ptr=%d", errCode, ptr)
 	}
-	return &Encoder{ptr: ptr}, nil
+	return &Encoder{ptr: ptr, out: make([]byte, maxEncodedBytes)}, nil
 }
 
 func (e *Encoder) Encode(pcm []int16) ([]byte, error) {
@@ -76,18 +78,17 @@ func (e *Encoder) Encode(pcm []int16) ([]byte, error) {
 		return nil, fmt.Errorf("empty PCM data")
 	}
 
-	const maxDataBytes = 4000
-	if cap(e.out) < maxDataBytes {
-		e.out = make([]byte, maxDataBytes)
+	if cap(e.out) < maxEncodedBytes {
+		e.out = make([]byte, maxEncodedBytes)
 	}
-	out := e.out[:maxDataBytes]
+	out := e.out[:maxEncodedBytes]
 
 	n, _, _ := syscall.SyscallN(opusFns.encode,
 		e.ptr,
 		uintptr(unsafe.Pointer(&pcm[0])),
 		uintptr(frameSize),
 		uintptr(unsafe.Pointer(&out[0])),
-		uintptr(maxDataBytes),
+		uintptr(maxEncodedBytes),
 	)
 	runtime.KeepAlive(pcm)
 	runtime.KeepAlive(out)
@@ -97,8 +98,8 @@ func (e *Encoder) Encode(pcm []int16) ([]byte, error) {
 	if bytesWritten < 0 {
 		return nil, fmt.Errorf("opus_encode failed: %d", bytesWritten)
 	}
-	if bytesWritten > maxDataBytes {
-		bytesWritten = maxDataBytes
+	if bytesWritten > maxEncodedBytes {
+		bytesWritten = maxEncodedBytes
 	}
 	// 返回的切片复用了内部缓冲，调用方需在下一次 Encode 前消费或复制。
 	return out[:bytesWritten], nil

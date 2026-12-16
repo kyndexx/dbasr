@@ -71,6 +71,17 @@ type Frame struct {
 	Fields      []RawField `json:"fields"`
 }
 
+// Response 是服务端响应的轻量视图：只保留事件、状态和结果 JSON，
+// 不构建 RawField 列表，也不复制音频等无关字段。
+type Response struct {
+	RequestID   string `json:"request_id,omitempty"`
+	TaskID      string `json:"task_id,omitempty"`
+	Event       string `json:"event,omitempty"`
+	StatusCode  uint64 `json:"status_code,omitempty"`
+	StatusText  string `json:"status_text,omitempty"`
+	PayloadJSON string `json:"payload_json,omitempty"`
+}
+
 func EncodeStartTask(appKey, requestID string) []byte {
 	var b []byte
 	b = appendBytes(b, 2, []byte(appKey))
@@ -176,6 +187,91 @@ func Decode(data []byte) (*Frame, error) {
 	return f, nil
 }
 
+// DecodeResponse 解析服务端响应帧，语义与 Decode 对响应字段的处理保持一致，
+// 但跳过原始字段列表构建和所有无关/二进制字段的复制。
+func DecodeResponse(raw []byte) (*Response, error) {
+	r := &Response{}
+	for i := 0; i < len(raw); {
+		key, n, ok := readVarint(raw[i:])
+		if !ok {
+			return nil, errors.New("bad key varint")
+		}
+		i += n
+		num := int(key >> 3)
+		wt := WireType(key & 7)
+		switch wt {
+		case WireVarint:
+			v, n, ok := readVarint(raw[i:])
+			if !ok {
+				return nil, errors.New("bad varint value")
+			}
+			i += n
+			if num == 5 {
+				r.StatusCode = v
+			}
+		case WireBytes:
+			ln, n, ok := readVarint(raw[i:])
+			if !ok {
+				return nil, errors.New("bad length varint")
+			}
+			i += n
+			if ln > uint64(len(raw)-i) {
+				return nil, fmt.Errorf("length %d exceeds remaining %d", ln, len(raw)-i)
+			}
+			b := raw[i : i+int(ln)]
+			i += int(ln)
+			switch num {
+			case 1:
+				if len(b) > 0 && isUTF8Text(b) {
+					r.RequestID = string(b)
+				}
+			case 2:
+				// 兼容 Decode 的启发式：短字段视为 app_key，不作为 task_id。
+				if len(b) >= 20 && isUTF8Text(b) {
+					r.TaskID = string(b)
+				}
+			case 4:
+				if len(b) > 0 && isUTF8Text(b) {
+					r.Event = string(b)
+				}
+			case 5:
+				if len(b) > 0 && isUTF8Text(b) {
+					r.Event = string(b)
+				}
+			case 6:
+				if len(b) > 0 && isUTF8Text(b) {
+					if looksJSONBytes(b) {
+						r.PayloadJSON = string(b)
+					} else {
+						r.StatusText = string(b)
+					}
+				}
+			case 7:
+				if len(b) > 0 && isUTF8Text(b) && looksJSONBytes(b) {
+					r.PayloadJSON = string(b)
+				}
+			case 8:
+				if len(b) > 0 && isUTF8Text(b) {
+					r.RequestID = string(b)
+				}
+			}
+		case WireFixed64:
+			if len(raw)-i < 8 {
+				return nil, errors.New("truncated fixed64")
+			}
+			i += 8
+		case WireFixed32:
+			if len(raw)-i < 4 {
+				return nil, errors.New("truncated fixed32")
+			}
+			i += 4
+		default:
+			return nil, fmt.Errorf("unsupported wire type %d at field %d", wt, num)
+		}
+	}
+	return r, nil
+}
+
 func decodeRaw(data []byte) ([]RawField, error) {
 	var out []RawField
 	for i := 0; i < len(data); {
@@ -276,6 +372,16 @@ func looksJSON(s string) bool {
 		return false
 	}
 	for _, c := range s {
+		if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+			continue
+		}
+		return c == '{' || c == '['
+	}
+	return false
+}
+
+func looksJSONBytes(b []byte) bool {
+	for _, c := range b {
 		if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
 			continue
 		}

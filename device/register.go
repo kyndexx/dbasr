@@ -1,6 +1,8 @@
 package device
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -15,12 +17,21 @@ import (
 const (
 	// 官方输入法 1.3.7+ 已将注册域名迁移到 log-klink，旧域名在部分网络环境下会被拦截。
 	RegisterURL = "https://log-klink.zijieapi.com/service/2/device_register/"
-	SettingsURL = "https://is.snssdk.com/service/settings/v3/"
-	AppID       = 401734
+	// RegisterFallbackURL 是主注册域名失败或超时后的兜底端点。
+	RegisterFallbackURL = "https://log.snssdk.com/service/2/device_register/"
+	SettingsURL         = "https://is.snssdk.com/service/settings/v3/"
+	AppID               = 401734
 	// 官方客户端内置的固定 ASR app key。
 	// settings 接口返回的 asr_config.app_key 只是配置默认值，现在拿它做路由会报
 	// 50700000 service discovery failure。
 	ASRAppKey = "OrnqKvSSrs"
+)
+
+var (
+	// registerEndpoints 可在测试中替换为本地 httptest 地址。
+	registerEndpoints      = []string{RegisterURL, RegisterFallbackURL}
+	registerAttemptTimeout = 6 * time.Second
+	registerTotalTimeout   = 12 * time.Second
 )
 
 type DeviceCredentials struct {
@@ -106,28 +117,58 @@ func (c *DeviceCredentials) Register() error {
 	params.Set("os_version", "9")
 
 	bodyJSON, _ := json.Marshal(body)
-	reqURL := RegisterURL + "?" + params.Encode()
+	query := params.Encode()
+	endpoints := registerEndpoints
+	if len(endpoints) == 0 {
+		return fmt.Errorf("register failed: no endpoint configured")
+	}
 
-	req, err := http.NewRequest("POST", reqURL, strings.NewReader(string(bodyJSON)))
+	ctx, cancel := context.WithTimeout(context.Background(), registerTotalTimeout)
+	defer cancel()
+
+	errs := make([]string, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if ctx.Err() != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", endpoint, ctx.Err()))
+			continue
+		}
+		deviceID, installID, err := registerAt(ctx, endpoint, query, bodyJSON)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", endpoint, err))
+			continue
+		}
+		c.DeviceID = deviceID
+		c.InstallID = installID
+		return nil
+	}
+	return fmt.Errorf("register failed: %s", strings.Join(errs, "; "))
+}
+
+func registerAt(ctx context.Context, endpoint, query string, bodyJSON []byte) (deviceID, installID string, err error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, registerAttemptTimeout)
+	defer cancel()
+
+	reqURL := endpoint + "?" + query
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, reqURL, bytes.NewReader(bodyJSON))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return "", "", fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("User-Agent", ua())
 	req.Header.Set("Content-Type", "application/json")
 
-	httpClient := &http.Client{Timeout: 10 * time.Second}
+	httpClient := &http.Client{}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("http post: %w", err)
+		return "", "", fmt.Errorf("http post: %w", err)
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return fmt.Errorf("read body: %w", err)
+		return "", "", fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("register http=%d body=%s", resp.StatusCode, string(respBody))
+		return "", "", fmt.Errorf("register http=%d body=%s", resp.StatusCode, string(respBody))
 	}
 	var result struct {
 		DeviceID    int    `json:"device_id"`
@@ -136,23 +177,20 @@ func (c *DeviceCredentials) Register() error {
 		InstallStr  string `json:"install_id_str"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return fmt.Errorf("parse body=%s: %w", string(respBody), err)
+		return "", "", fmt.Errorf("parse body=%s: %w", string(respBody), err)
 	}
-	deviceID := fmt.Sprintf("%d", result.DeviceID)
+	deviceID = fmt.Sprintf("%d", result.DeviceID)
 	if result.DeviceID == 0 && result.DeviceIDStr != "" && result.DeviceIDStr != "0" {
 		deviceID = result.DeviceIDStr
 	}
 	if deviceID == "0" || deviceID == "" {
-		return fmt.Errorf("register failed: body=%s", string(respBody))
+		return "", "", fmt.Errorf("register failed: body=%s", string(respBody))
 	}
-	installID := fmt.Sprintf("%d", result.InstallID)
+	installID = fmt.Sprintf("%d", result.InstallID)
 	if result.InstallID == 0 && result.InstallStr != "" {
 		installID = result.InstallStr
 	}
-
-	c.DeviceID = deviceID
-	c.InstallID = installID
-	return nil
+	return deviceID, installID, nil
 }
 
 func (c *DeviceCredentials) GetToken() error {

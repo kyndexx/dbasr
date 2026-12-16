@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"online_asr_go/sami"
@@ -35,29 +36,42 @@ type ASRResult struct {
 	Text    string
 	IsFinal bool
 	Error   string
+	// ConnID 标识产生该结果的连接代次，用于丢弃旧连接残留事件。
+	ConnID uint64
 }
 
 // ErrSendQueueFull 表示音频发送队列已满（网络写入阻塞时用于丢弃最新音频帧）。
 var ErrSendQueueFull = errors.New("send queue full")
 
+// 预热连接最长可复用时间；超过后视为过期，重新拨号。
+const warmConnMaxAge = 30 * time.Second
+
 type Client struct {
-	cfg       *Config
-	mu        sync.Mutex
-	connectMu sync.Mutex
-	conn      *websocket.Conn
-	writeCh   chan []byte
-	taskID    string
-	used      bool // 当前连接是否已经发起过 Task（同一连接不能重复 StartTask）
-	resultCh  chan ASRResult
-	closeOnce sync.Once
-	done      chan struct{}
+	cfg           *Config
+	mu            sync.Mutex
+	dialGate      chan struct{} // 可取消的串行化拨号闸门，避免 Warmup 与 StartSession 同时拨号
+	conn          *websocket.Conn
+	writeCh       chan []byte
+	connGen       uint64 // 每次成功安装连接递增
+	activeGen     uint64 // 当前有效连接代次；0 表示无有效连接
+	connAt        time.Time
+	taskID        string
+	used          bool // 当前连接是否已经发起过 Task（同一连接不能重复 StartTask）
+	sessionActive bool // 当前是否处于活跃会话（防止 Warmup 关闭会话中的连接）
+	resultCh      chan ASRResult
+	closeOnce     sync.Once
+	done          chan struct{}
+	tlsCache      tls.ClientSessionCache
+	warmupBusy    atomic.Bool
 }
 
 func NewClient(cfg *Config) *Client {
 	return &Client{
 		cfg:      cfg,
+		dialGate: make(chan struct{}, 1),
 		resultCh: make(chan ASRResult, 256),
 		done:     make(chan struct{}),
+		tlsCache: tls.NewLRUClientSessionCache(8),
 	}
 }
 
@@ -70,39 +84,61 @@ func uuid() string {
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func (c *Client) resetConnection() {
-	c.mu.Lock()
-	old := c.conn
-	oldCh := c.writeCh
+func closeConnPair(conn *websocket.Conn, ch chan []byte) {
+	if conn != nil {
+		conn.Close()
+	}
+	if ch != nil {
+		close(ch)
+	}
+}
+
+// detachLocked 解除当前连接所有权，调用者负责安全关闭返回的 conn/ch。
+func (c *Client) detachLocked() (*websocket.Conn, chan []byte) {
+	conn := c.conn
+	ch := c.writeCh
 	c.conn = nil
 	c.writeCh = nil
 	c.taskID = ""
 	c.used = false
-	c.mu.Unlock()
-	if old != nil {
-		old.Close()
-	}
-	if oldCh != nil {
-		close(oldCh)
-	}
+	c.sessionActive = false
+	c.activeGen = 0
+	return conn, ch
 }
 
-func (c *Client) EnsureConnected(ctx context.Context) error {
+func (c *Client) resetConnection() {
 	c.mu.Lock()
-	if c.conn != nil {
-		c.mu.Unlock()
-		return nil // already connected
-	}
+	conn, ch := c.detachLocked()
 	c.mu.Unlock()
-	return c.Connect(ctx)
+	closeConnPair(conn, ch)
 }
 
-func (c *Client) Connect(ctx context.Context) error {
-	c.connectMu.Lock()
-	defer c.connectMu.Unlock()
-
-	// 新会话使用全新的 WebSocket 连接，避免旧连接上的 Task 状态残留
+// Reset 主动关闭并清理当前连接（会话结束/失败后调用，确保不会残留旧任务连接）。
+func (c *Client) Reset() {
 	c.resetConnection()
+}
+
+func (c *Client) acquireDial(ctx context.Context) error {
+	select {
+	case c.dialGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return errors.New("client closed")
+	}
+}
+
+func (c *Client) releaseDial() {
+	<-c.dialGate
+}
+
+func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
+	select {
+	case <-c.done:
+		return nil, errors.New("client closed")
+	default:
+	}
 
 	wsURL := c.cfg.WsURL()
 	log.Printf("[CONNECT] %s", wsURL)
@@ -110,7 +146,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	dialer := &websocket.Dialer{
 		HandshakeTimeout: time.Duration(c.cfg.ConnectTimeout) * time.Second,
 		TLSClientConfig: &tls.Config{
-			ClientSessionCache: tls.NewLRUClientSessionCache(8),
+			ClientSessionCache: c.tlsCache,
 		},
 	}
 
@@ -122,22 +158,159 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	conn, _, err := dialer.DialContext(ctx, wsURL, httpHeader)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return nil, fmt.Errorf("dial: %w", err)
 	}
+	return conn, nil
+}
 
+// installConn 安装新连接并启动读写循环；返回连接代次，0 表示客户端已关闭。
+func (c *Client) installConn(conn *websocket.Conn, used bool) uint64 {
 	writeCh := make(chan []byte, 256)
 	c.mu.Lock()
+	select {
+	case <-c.done:
+		c.mu.Unlock()
+		conn.Close()
+		return 0
+	default:
+	}
+	oldConn := c.conn
+	oldCh := c.writeCh
+	c.connGen++
+	gen := c.connGen
 	c.conn = conn
 	c.writeCh = writeCh
-	c.used = false
+	c.activeGen = gen
+	c.connAt = time.Now()
+	c.used = used
+	c.sessionActive = used
+	c.taskID = ""
 	c.mu.Unlock()
 
-	go c.readLoop(conn)
-	go c.writeLoop(conn, writeCh)
+	closeConnPair(oldConn, oldCh)
+	go c.readLoop(gen, conn)
+	go c.writeLoop(gen, conn, writeCh)
+	return gen
+}
+
+// Warmup 在后台/调用方 goroutine 中预先建立一条干净连接，供下一次 StartSession 复用。
+// 若已有连接（预热完成或会话进行中）则立即返回；dialGate 保证与 StartSession 不会并发拨号。
+func (c *Client) Warmup(ctx context.Context) {
+	if !c.warmupBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.warmupBusy.Store(false)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[RECOVER] Warmup: %v", r)
+		}
+	}()
+
+	if err := c.acquireDial(ctx); err != nil {
+		return
+	}
+	defer c.releaseDial()
+
+	c.mu.Lock()
+	if c.conn != nil {
+		if c.sessionActive || (!c.used && time.Since(c.connAt) <= warmConnMaxAge) {
+			c.mu.Unlock()
+			return
+		}
+		// 上次会话遗留连接或过期空闲连接：替换掉
+		oldConn, oldCh := c.detachLocked()
+		c.mu.Unlock()
+		closeConnPair(oldConn, oldCh)
+	} else {
+		c.mu.Unlock()
+	}
+
+	conn, err := c.dial(ctx)
+	if err != nil {
+		select {
+		case <-c.done:
+		default:
+			log.Printf("[WARMUP] failed: %v", err)
+		}
+		return
+	}
+	if c.installConn(conn, false) == 0 {
+		return
+	}
+	log.Printf("[WARMUP] connection prepared")
+}
+
+func (c *Client) EnsureConnected(ctx context.Context) error {
+	c.mu.Lock()
+	connected := c.conn != nil
+	c.mu.Unlock()
+	if connected {
+		return nil
+	}
+	return c.Connect(ctx)
+}
+
+// Connect 强制建立一条全新连接（旧连接失效并关闭）。
+func (c *Client) Connect(ctx context.Context) error {
+	if err := c.acquireDial(ctx); err != nil {
+		return err
+	}
+	defer c.releaseDial()
+
+	c.mu.Lock()
+	oldConn, oldCh := c.detachLocked()
+	c.mu.Unlock()
+	closeConnPair(oldConn, oldCh)
+
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return err
+	}
+	if c.installConn(conn, false) == 0 {
+		return errors.New("client closed")
+	}
 	return nil
 }
 
-func (c *Client) readLoop(conn *websocket.Conn) {
+// prepareForSession 优先复用预连接；否则在 dialGate 下拨新连接并标记为已使用。
+// reused=true 表示复用了预先建立的连接（握手失败时允许快速换新连接重试一次）。
+func (c *Client) prepareForSession(ctx context.Context) (reused bool, err error) {
+	c.mu.Lock()
+	if c.conn != nil && !c.used && time.Since(c.connAt) <= warmConnMaxAge {
+		c.used = true
+		c.sessionActive = true
+		c.mu.Unlock()
+		return true, nil
+	}
+	c.mu.Unlock()
+
+	if err := c.acquireDial(ctx); err != nil {
+		return false, err
+	}
+	defer c.releaseDial()
+
+	c.mu.Lock()
+	if c.conn != nil && !c.used && time.Since(c.connAt) <= warmConnMaxAge {
+		c.used = true
+		c.sessionActive = true
+		c.mu.Unlock()
+		return true, nil
+	}
+	oldConn, oldCh := c.detachLocked()
+	c.mu.Unlock()
+	closeConnPair(oldConn, oldCh)
+
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return false, err
+	}
+	if c.installConn(conn, true) == 0 {
+		return false, errors.New("client closed")
+	}
+	return false, nil
+}
+
+func (c *Client) readLoop(gen uint64, conn *websocket.Conn) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[RECOVER] readLoop: %v", r)
@@ -153,34 +326,45 @@ func (c *Client) readLoop(conn *websocket.Conn) {
 			}
 			// 已经切换到新连接时，旧连接的关闭/错误不能影响当前会话
 			c.mu.Lock()
-			if c.conn != conn {
+			if c.conn != conn || c.activeGen != gen {
 				c.mu.Unlock()
 				return
 			}
+			wasUsed := c.used
+			ch := c.writeCh
 			c.conn = nil
-			c.used = false
-			writeCh := c.writeCh
 			c.writeCh = nil
+			c.used = false
+			c.sessionActive = false
+			if !wasUsed {
+				c.activeGen = 0
+			}
 			c.mu.Unlock()
 			conn.Close()
-			if writeCh != nil {
-				close(writeCh)
+			if ch != nil {
+				close(ch)
 			}
 			log.Printf("[CONN] Connection lost: %v", err)
-			c.pushResult(ASRResult{Type: RespError, Error: fmt.Sprintf("connection lost: %v", err)})
+			if wasUsed {
+				c.pushResult(ASRResult{
+					Type:   RespError,
+					Error:  fmt.Sprintf("connection lost: %v", err),
+					ConnID: gen,
+				})
+			}
 			return
 		}
 		c.mu.Lock()
-		current := c.conn == conn
+		current := c.conn == conn && c.activeGen == gen
 		c.mu.Unlock()
 		if !current {
 			return
 		}
-		c.handleMessage(msg)
+		c.handleMessage(gen, msg)
 	}
 }
 
-func (c *Client) writeLoop(conn *websocket.Conn, ch <-chan []byte) {
+func (c *Client) writeLoop(gen uint64, conn *websocket.Conn, ch <-chan []byte) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[RECOVER] writeLoop: %v", r)
@@ -197,7 +381,7 @@ func (c *Client) writeLoop(conn *websocket.Conn, ch <-chan []byte) {
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
 				c.mu.Lock()
-				current := c.conn == conn
+				current := c.conn == conn && c.activeGen == gen
 				c.mu.Unlock()
 				if current {
 					log.Printf("[WRITE] send failed: %v", err)
@@ -210,6 +394,17 @@ func (c *Client) writeLoop(conn *websocket.Conn, ch <-chan []byte) {
 }
 
 func (c *Client) pushResult(r ASRResult) {
+	stale := func() bool {
+		if r.ConnID == 0 {
+			return false
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return r.ConnID != c.activeGen
+	}
+	if stale() {
+		return
+	}
 	select {
 	case c.resultCh <- r:
 		return
@@ -219,14 +414,23 @@ func (c *Client) pushResult(r ASRResult) {
 	if r.Type == RespInterimResult {
 		return
 	}
-	select {
-	case c.resultCh <- r:
-	case <-c.done:
+	for {
+		select {
+		case c.resultCh <- r:
+			return
+		case <-c.done:
+			return
+		case <-time.After(50 * time.Millisecond):
+			// 旧连接在阻塞期间被替换时及时退出，避免 goroutine 泄漏
+			if stale() {
+				return
+			}
+		}
 	}
 }
 
-func (c *Client) handleMessage(raw []byte) {
-	fr, err := sami.Decode(raw)
+func (c *Client) handleMessage(gen uint64, raw []byte) {
+	fr, err := sami.DecodeResponse(raw)
 	if err != nil {
 		log.Printf("[DECODE ERROR] %v", err)
 		return
@@ -235,20 +439,20 @@ func (c *Client) handleMessage(raw []byte) {
 	switch fr.Event {
 	case "TaskStarted":
 		log.Printf("[TASK] Started: task=%s", fr.RequestID)
-		c.pushResult(ASRResult{Type: RespTaskStarted})
+		c.pushResult(ASRResult{Type: RespTaskStarted, ConnID: gen})
 
 	case "SessionStarted":
 		log.Printf("[SESSION] Started")
-		c.pushResult(ASRResult{Type: RespSessionStarted})
+		c.pushResult(ASRResult{Type: RespSessionStarted, ConnID: gen})
 
 	case "SessionFinished":
 		log.Printf("[SESSION] Finished")
-		c.pushResult(ASRResult{Type: RespSessionFinished})
+		c.pushResult(ASRResult{Type: RespSessionFinished, ConnID: gen})
 
 	case "TaskFailed", "SessionFailed":
 		msg := fmt.Sprintf("server error: %s (%s)", fr.Event, fr.StatusText)
 		log.Printf("[ERROR] %s", msg)
-		c.pushResult(ASRResult{Type: RespError, Error: msg})
+		c.pushResult(ASRResult{Type: RespError, Error: msg, ConnID: gen})
 
 	default:
 		if fr.PayloadJSON == "" {
@@ -291,9 +495,9 @@ func (c *Client) handleMessage(raw []byte) {
 		isFinal := !isInterim && (isVADFinished || r.IsVADFinished == nil)
 		if isFinal {
 			log.Printf("[FINAL] %d chars", len([]rune(r.Text)))
-			c.pushResult(ASRResult{Type: RespFinalResult, Text: r.Text, IsFinal: true})
+			c.pushResult(ASRResult{Type: RespFinalResult, Text: r.Text, IsFinal: true, ConnID: gen})
 		} else {
-			c.pushResult(ASRResult{Type: RespInterimResult, Text: r.Text, IsFinal: false})
+			c.pushResult(ASRResult{Type: RespInterimResult, Text: r.Text, IsFinal: false, ConnID: gen})
 		}
 	}
 }
@@ -338,7 +542,7 @@ func (c *Client) drainResults() {
 	}
 }
 
-func (c *Client) waitForResult(ctx context.Context, expected ResponseType, timeout time.Duration) (ASRResult, error) {
+func (c *Client) waitForResult(ctx context.Context, connID uint64, expected ResponseType, timeout time.Duration) (ASRResult, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
@@ -346,9 +550,15 @@ func (c *Client) waitForResult(ctx context.Context, expected ResponseType, timeo
 		select {
 		case <-ctx.Done():
 			return ASRResult{}, ctx.Err()
+		case <-c.done:
+			return ASRResult{}, errors.New("client closed")
 		case <-timer.C:
 			return ASRResult{}, fmt.Errorf("timeout waiting for %v", expected)
 		case r := <-c.resultCh:
+			// 忽略旧连接残留在队列里的事件
+			if r.ConnID != 0 && r.ConnID != connID {
+				continue
+			}
 			if r.Type == expected {
 				return r, nil
 			}
@@ -363,32 +573,24 @@ func (c *Client) waitForResult(ctx context.Context, expected ResponseType, timeo
 	}
 }
 
-func (c *Client) StartSession(ctx context.Context) error {
-	c.mu.Lock()
-	needReconnect := c.conn == nil || c.used
-	c.mu.Unlock()
-
-	// 同一个 WebSocket 连接上重复 StartTask 会被服务端以 TaskFailed
-	// (TaskAlreadyStarted) 拒绝并断开，所以每次会话都重连。
-	if needReconnect {
-		if err := c.Connect(ctx); err != nil {
-			return err
-		}
-	}
+func (c *Client) startSessionOnConn(ctx context.Context, gen uint64) error {
 	// 清掉上一轮失败/关闭残留的事件，避免被本轮 waitForResult 误消费
 	c.drainResults()
 
 	taskID := uuid()
 	c.mu.Lock()
+	if c.conn == nil || !c.used || c.activeGen != gen {
+		c.mu.Unlock()
+		return fmt.Errorf("not connected")
+	}
 	c.taskID = taskID
-	c.used = true
 	c.mu.Unlock()
 	log.Printf("[TASK] taskID=%s", taskID)
 
 	if err := c.sendBinary(sami.EncodeStartTask(c.cfg.Token, taskID), 5*time.Second); err != nil {
 		return fmt.Errorf("send StartTask: %w", err)
 	}
-	if _, err := c.waitForResult(ctx, RespTaskStarted, 10*time.Second); err != nil {
+	if _, err := c.waitForResult(ctx, gen, RespTaskStarted, 10*time.Second); err != nil {
 		return fmt.Errorf("StartTask: %w", err)
 	}
 
@@ -396,12 +598,47 @@ func (c *Client) StartSession(ctx context.Context) error {
 	if err := c.sendBinary(sami.EncodeStartSession(c.cfg.Token, taskID, []byte(sessionJSON)), 5*time.Second); err != nil {
 		return fmt.Errorf("send StartSession: %w", err)
 	}
-	if _, err := c.waitForResult(ctx, RespSessionStarted, 10*time.Second); err != nil {
+	if _, err := c.waitForResult(ctx, gen, RespSessionStarted, 10*time.Second); err != nil {
 		return fmt.Errorf("StartSession: %w", err)
 	}
-
-	log.Printf("[READY] Session ready, start speaking...")
 	return nil
+}
+
+func (c *Client) StartSession(ctx context.Context) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		reused, err := c.prepareForSession(ctx)
+		if err != nil {
+			return err
+		}
+		c.mu.Lock()
+		gen := c.activeGen
+		c.mu.Unlock()
+		if gen == 0 {
+			if attempt == 0 {
+				continue
+			}
+			return fmt.Errorf("not connected")
+		}
+
+		err = c.startSessionOnConn(ctx, gen)
+		if err == nil {
+			log.Printf("[READY] Session ready, start speaking...")
+			return nil
+		}
+
+		// 握手失败：丢弃该连接，避免残留状态影响下一次尝试
+		c.resetConnection()
+		if ctx.Err() != nil {
+			return err
+		}
+		if reused && attempt == 0 {
+			// 预连接可能已被服务器空闲回收或刚好断开，快速换一条新连接重试一次
+			log.Printf("[RETRY] prepared connection handshake failed: %v", err)
+			continue
+		}
+		return err
+	}
+	return fmt.Errorf("start session failed")
 }
 
 func (c *Client) SendOpusFrame(frameData []byte, frameState int, timestampMS int64) error {
@@ -418,11 +655,14 @@ func (c *Client) SendOpusFrame(frameData []byte, frameState int, timestampMS int
 func (c *Client) FinishSession(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	taskID := c.taskID
+	gen := c.activeGen
 	c.taskID = ""
 	c.mu.Unlock()
 	if taskID == "" {
 		return "", fmt.Errorf("no active session")
 	}
+	// 一条连接只能承载一个 Task，FinishSession 结束后即可关闭，供预热下一条连接
+	defer c.resetConnection()
 
 	log.Printf("[FINISH] Sending FinishSession...")
 	if err := c.sendBinary(sami.EncodeFinishSession(c.cfg.Token, taskID), 5*time.Second); err != nil {
@@ -430,24 +670,43 @@ func (c *Client) FinishSession(ctx context.Context) (string, error) {
 	}
 
 	var finalTexts []string
+	latestInterim := ""
 	timeout := time.After(15 * time.Second)
 	for {
 		select {
 		case <-ctx.Done():
-			return concatTexts(finalTexts), ctx.Err()
+			return finishText(finalTexts, latestInterim), ctx.Err()
+		case <-c.done:
+			return finishText(finalTexts, latestInterim), errors.New("client closed")
 		case <-timeout:
-			return concatTexts(finalTexts), nil
+			return finishText(finalTexts, latestInterim), nil
 		case r := <-c.resultCh:
+			if r.ConnID != 0 && r.ConnID != gen {
+				continue
+			}
 			switch r.Type {
 			case RespFinalResult:
 				finalTexts = append(finalTexts, r.Text)
+			case RespInterimResult:
+				if r.Text != "" {
+					latestInterim = r.Text
+				}
 			case RespSessionFinished:
-				return concatTexts(finalTexts), nil
+				return finishText(finalTexts, latestInterim), nil
 			case RespError:
-				return concatTexts(finalTexts), fmt.Errorf("%s", r.Error)
+				return finishText(finalTexts, latestInterim), fmt.Errorf("%s", r.Error)
 			}
 		}
 	}
+}
+
+func finishText(finalTexts []string, latestInterim string) string {
+	res := concatTexts(finalTexts)
+	if res == "" {
+		// 某些场景终稿帧文本为空（如短句），用最后一条带标点的中间结果兜底
+		return latestInterim
+	}
+	return res
 }
 
 func (c *Client) Results() <-chan ASRResult {
@@ -470,16 +729,8 @@ func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		close(c.done)
 		c.mu.Lock()
-		conn := c.conn
-		writeCh := c.writeCh
-		c.conn = nil
-		c.writeCh = nil
+		conn, ch := c.detachLocked()
 		c.mu.Unlock()
-		if conn != nil {
-			conn.Close()
-		}
-		if writeCh != nil {
-			close(writeCh)
-		}
+		closeConnPair(conn, ch)
 	})
 }

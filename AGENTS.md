@@ -14,10 +14,11 @@ This project is a Go 1.24 module (`online_asr_go`) with no external build depend
 │   ├── pe.go             # Reflective PE loader for embedded opus.dll
 │   └── opus.dll          # Embedded via //go:embed, never extracted to disk
 ├── sami/                 # SAMI wire-protocol encode/decode
-├── store/                # Registry storage for credentials/hotkey + legacy read-only migration
-├── tray/                 # Windows UI (overlay, scrolling, icons, hotkey, clipboard)
+├── store/                # Registry storage for credentials/hotkey/autostart + legacy migration
+├── tray/                 # Windows UI (translucent overlay, scrolling, waveform, settings, icons, clipboard)
 ├── go.mod / go.sum
 ├── build.bat             # Windows build script (single GUI exe)
+├── cmd/tray/rsrc.syso    # Exe icon/version/manifest resources
 └── doubaoime.exe         # Prebuilt binary (tracked in git)
 ```
 

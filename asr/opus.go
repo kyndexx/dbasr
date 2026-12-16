@@ -2,12 +2,18 @@ package asr
 
 import "online_asr_go/opusenc"
 
+// frameSlabSize 是帧输出缓冲区的分配粒度。每帧仍返回独立所有权的切片
+// （互不覆盖、无需调用方释放），但多帧共享同一块 slab，显著减少小对象数量
+// 和 GC 扫描开销。
+const frameSlabSize = 32 * 1024
+
 type OpusEncoder struct {
 	enc        *opusenc.Encoder
 	sampleRate int
 	channels   int
 	frameSize  int
 	pcm16      []int16
+	slab       []byte // 当前尚未切分的帧所有权区域
 }
 
 func NewOpusEncoder(sampleRate, channels, frameDurationMs int) (*OpusEncoder, error) {
@@ -31,9 +37,22 @@ func (e *OpusEncoder) Encode(pcm []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// opusenc 内部缓冲会被下一帧覆盖，这里复制出独立切片供异步队列持有。
-	out := make([]byte, len(encoded))
+	// opusenc 内部缓冲会被下一帧覆盖，这里从 slab 切出独立区域并复制，
+	// 返回的切片归调用方所有，可安全放入异步队列。
+	n := len(encoded)
+	if n == 0 {
+		return []byte{}, nil
+	}
+	if len(e.slab) < n {
+		size := frameSlabSize
+		if n > size {
+			size = n
+		}
+		e.slab = make([]byte, size)
+	}
+	out := e.slab[:n:n] // 限制 cap，防止调用方 append 覆盖同一 slab 的后续帧
 	copy(out, encoded)
+	e.slab = e.slab[n:]
 	return out, nil
 }
 
@@ -43,6 +62,7 @@ func (e *OpusEncoder) FrameSize() int {
 
 func (e *OpusEncoder) Close() {
 	e.enc.Close()
+	e.slab = nil
 }
 
 func (e *OpusEncoder) fillPCM(pcm []byte) {
@@ -50,10 +70,9 @@ func (e *OpusEncoder) fillPCM(pcm []byte) {
 	if samples > e.frameSize {
 		samples = e.frameSize
 	}
-	for i := 0; i < samples; i++ {
-		e.pcm16[i] = int16(pcm[i*2]) | int16(pcm[i*2+1])<<8
+	dst := e.pcm16[:samples]
+	for i := range dst {
+		dst[i] = int16(pcm[i*2]) | int16(pcm[i*2+1])<<8
 	}
-	for i := samples; i < e.frameSize; i++ {
-		e.pcm16[i] = 0
-	}
+	clear(e.pcm16[samples:])
 }
