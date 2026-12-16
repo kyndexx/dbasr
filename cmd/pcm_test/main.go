@@ -50,7 +50,7 @@ func main() {
 	q.Set("did", deviceID)
 	q.Set("iid", "885530496348905")
 	q.Set("install_id", "885530496348905")
-	
+
 	q.Set("token", `{"device_id":"885530496344809","aid":"401734"}`)
 	q.Set("user_agent", "")
 	q.Set("forwarded", "")
@@ -58,7 +58,7 @@ func main() {
 	q.Set("mobile", "")
 	q.Set("update_version_code", "100311008")
 	q.Set("channel", "official")
-	
+
 	q.Set("ip", "0")
 	u.RawQuery = q.Encode()
 
@@ -66,7 +66,7 @@ func main() {
 	log.Printf("taskID=%s deviceID=%s", taskID, deviceID)
 
 	dialer := &websocket.Dialer{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: false},
+		TLSClientConfig:  &tls.Config{InsecureSkipVerify: false},
 		HandshakeTimeout: 10 * time.Second,
 	}
 
@@ -139,7 +139,13 @@ func main() {
 		}
 		audioChunk := audioRaw[offset:end]
 
-		taskReq := sami.EncodeTaskRequest(taskID, seq, time.Now().UnixMilli(), audioChunk)
+		frameState := sami.FrameStateMiddle
+		if chunkIdx == 0 {
+			frameState = sami.FrameStateFirst
+		} else if end == len(audioRaw) {
+			frameState = sami.FrameStateLast
+		}
+		taskReq := sami.EncodeTaskRequest(taskID, time.Now().UnixMilli(), frameState, audioChunk)
 		sendAndRead(taskReq, fmt.Sprintf("TaskRequest seq=%d len=%d", seq, len(audioChunk)))
 
 		seq++

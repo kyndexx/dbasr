@@ -18,7 +18,7 @@ import (
 type ResponseType int
 
 const (
-	RespTaskStarted    ResponseType = iota
+	RespTaskStarted ResponseType = iota
 	RespSessionStarted
 	RespSessionFinished
 	RespInterimResult
@@ -39,6 +39,7 @@ type Client struct {
 	conn      *websocket.Conn
 	mu        sync.Mutex
 	taskID    string
+	used      bool // 当前连接是否已经发起过 Task（同一连接不能重复 StartTask）
 	resultCh  chan ASRResult
 	closeOnce sync.Once
 	done      chan struct{}
@@ -71,7 +72,22 @@ func (c *Client) EnsureConnected(ctx context.Context) error {
 	return c.Connect(ctx)
 }
 
+func (c *Client) resetConnection() {
+	c.mu.Lock()
+	old := c.conn
+	c.conn = nil
+	c.taskID = ""
+	c.used = false
+	c.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+}
+
 func (c *Client) Connect(ctx context.Context) error {
+	// 新会话使用全新的 WebSocket 连接，避免旧连接上的 Task 状态残留
+	c.resetConnection()
+
 	wsURL := c.cfg.WsURL()
 	log.Printf("[CONNECT] %s", wsURL)
 
@@ -89,31 +105,46 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
+	c.mu.Lock()
 	c.conn = conn
+	c.used = false
+	c.mu.Unlock()
 
-	go c.readLoop()
+	go c.readLoop(conn)
 	return nil
 }
 
-func (c *Client) readLoop() {
+func (c *Client) readLoop(conn *websocket.Conn) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[RECOVER] readLoop: %v", r)
 		}
 	}()
 	for {
-		_, msg, err := c.conn.ReadMessage()
+		_, msg, err := conn.ReadMessage()
 		if err != nil {
 			select {
 			case <-c.done:
 				return
 			default:
 			}
-			log.Printf("[CONN] Connection lost: %v", err)
+			// 已经切换到新连接时，旧连接的关闭/错误不能影响当前会话
 			c.mu.Lock()
+			if c.conn != conn {
+				c.mu.Unlock()
+				return
+			}
 			c.conn = nil
+			c.used = false
 			c.mu.Unlock()
+			log.Printf("[CONN] Connection lost: %v", err)
 			c.pushResult(ASRResult{Type: RespError, Error: fmt.Sprintf("connection lost: %v", err)})
+			return
+		}
+		c.mu.Lock()
+		current := c.conn == conn
+		c.mu.Unlock()
+		if !current {
 			return
 		}
 		c.handleMessage(msg)
@@ -160,8 +191,9 @@ func (c *Client) handleMessage(raw []byte) {
 
 		var resp struct {
 			Results []struct {
-				Text      string `json:"text"`
-				IsInterim bool   `json:"is_interim"`
+				Text          string `json:"text"`
+				IsInterim     *bool  `json:"is_interim"`
+				IsVADFinished *bool  `json:"is_vad_finished"`
 			} `json:"results"`
 			Extra struct {
 				PacketNumber int  `json:"packet_number"`
@@ -173,19 +205,30 @@ func (c *Client) handleMessage(raw []byte) {
 			return
 		}
 
-		if resp.Results == nil {
+		// 服务端现在会返回多轨结果：
+		// results[0] 是整段会话的累计文本（带标点、会持续修正），
+		// results[1..] 是按分句/多遍解码的重复轨道。只取第一条，避免
+		// 重复上屏和中间结果回退。
+		if len(resp.Results) == 0 {
+			return
+		}
+		r := resp.Results[0]
+		if r.Text == "" {
 			return
 		}
 
-		for _, r := range resp.Results {
-			isFinal := !r.IsInterim
-			if isFinal {
-				log.Printf("[FINAL] %s", r.Text)
-				c.pushResult(ASRResult{Type: RespFinalResult, Text: r.Text, IsFinal: true})
-			} else {
-				log.Printf("[INTERIM] %s", r.Text)
-				c.pushResult(ASRResult{Type: RespInterimResult, Text: r.Text, IsFinal: false})
-			}
+		isInterim := r.IsInterim == nil || *r.IsInterim
+		isVADFinished := r.IsVADFinished != nil && *r.IsVADFinished
+		// 只有 “非中间结果 且 VAD 已结束（或旧服务端未提供该字段）” 才是终稿。
+		// 中途的 three-pass/nonstream 结果虽然文本已定稿，仍会随下一句被
+		// 重新加标点，不能当成最终结果提交。
+		isFinal := !isInterim && (isVADFinished || r.IsVADFinished == nil)
+		if isFinal {
+			log.Printf("[FINAL] %s", r.Text)
+			c.pushResult(ASRResult{Type: RespFinalResult, Text: r.Text, IsFinal: true})
+		} else {
+			log.Printf("[INTERIM] %s", r.Text)
+			c.pushResult(ASRResult{Type: RespInterimResult, Text: r.Text, IsFinal: false})
 		}
 	}
 }
@@ -193,7 +236,20 @@ func (c *Client) handleMessage(raw []byte) {
 func (c *Client) sendBinary(data []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.conn == nil {
+		return fmt.Errorf("not connected")
+	}
 	return c.conn.WriteMessage(websocket.BinaryMessage, data)
+}
+
+func (c *Client) drainResults() {
+	for {
+		select {
+		case <-c.resultCh:
+		default:
+			return
+		}
+	}
 }
 
 func (c *Client) waitForResult(ctx context.Context, expected ResponseType, timeout time.Duration) (ASRResult, error) {
@@ -211,7 +267,7 @@ func (c *Client) waitForResult(ctx context.Context, expected ResponseType, timeo
 				return r, nil
 			}
 			if r.Type == RespError {
-				return r, fmt.Errorf(r.Error)
+				return r, fmt.Errorf("%s", r.Error)
 			}
 			if r.Type == RespInterimResult || r.Type == RespHeartbeat {
 				continue
@@ -222,14 +278,28 @@ func (c *Client) waitForResult(ctx context.Context, expected ResponseType, timeo
 }
 
 func (c *Client) StartSession(ctx context.Context) error {
-	if err := c.EnsureConnected(ctx); err != nil {
-		return err
+	c.mu.Lock()
+	needReconnect := c.conn == nil || c.used
+	c.mu.Unlock()
+
+	// 同一个 WebSocket 连接上重复 StartTask 会被服务端以 TaskFailed
+	// (TaskAlreadyStarted) 拒绝并断开，所以每次会话都重连。
+	if needReconnect {
+		if err := c.Connect(ctx); err != nil {
+			return err
+		}
 	}
+	// 清掉上一轮失败/关闭残留的事件，避免被本轮 waitForResult 误消费
+	c.drainResults()
 
-	c.taskID = uuid()
-	log.Printf("[TASK] taskID=%s", c.taskID)
+	taskID := uuid()
+	c.mu.Lock()
+	c.taskID = taskID
+	c.used = true
+	c.mu.Unlock()
+	log.Printf("[TASK] taskID=%s", taskID)
 
-	if err := c.sendBinary(sami.EncodeStartTask(c.cfg.Token, c.taskID)); err != nil {
+	if err := c.sendBinary(sami.EncodeStartTask(c.cfg.Token, taskID)); err != nil {
 		return fmt.Errorf("send StartTask: %w", err)
 	}
 	if _, err := c.waitForResult(ctx, RespTaskStarted, 10*time.Second); err != nil {
@@ -237,7 +307,7 @@ func (c *Client) StartSession(ctx context.Context) error {
 	}
 
 	sessionJSON := c.cfg.SessionConfigJSON()
-	if err := c.sendBinary(sami.EncodeStartSession(c.cfg.Token, c.taskID, []byte(sessionJSON))); err != nil {
+	if err := c.sendBinary(sami.EncodeStartSession(c.cfg.Token, taskID, []byte(sessionJSON))); err != nil {
 		return fmt.Errorf("send StartSession: %w", err)
 	}
 	if _, err := c.waitForResult(ctx, RespSessionStarted, 10*time.Second); err != nil {
@@ -275,7 +345,7 @@ func (c *Client) FinishSession(ctx context.Context) (string, error) {
 			case RespSessionFinished:
 				return concatTexts(finalTexts), nil
 			case RespError:
-				return concatTexts(finalTexts), fmt.Errorf(r.Error)
+				return concatTexts(finalTexts), fmt.Errorf("%s", r.Error)
 			}
 		}
 	}

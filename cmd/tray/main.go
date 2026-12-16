@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 	"context"
@@ -25,13 +25,14 @@ type Engine struct {
 	creds *device.DeviceCredentials
 	app   *tray.App
 
-	mu         sync.Mutex
-	running    bool
-	targetHwnd uintptr // foreground window when hotkey pressed
-	cancel     context.CancelFunc
-	client     *asr.Client
-	opusEnc    *asr.OpusEncoder
-	finalText  string
+	mu           sync.Mutex
+	running      bool
+	targetHwnd   uintptr // foreground window when hotkey pressed
+	cancel       context.CancelFunc
+	client       *asr.Client
+	opusEnc      *asr.OpusEncoder
+	finalText    string
+	listenerDone chan struct{}
 }
 
 func main() {
@@ -96,8 +97,8 @@ func main() {
 
 	log.Printf("[READY] 豆包语音输入 - Alt+H 录音")
 	if err := app.Run(); err != nil {
-	log.Printf("[MAIN] Run() returned: %v", err)
-	log.Printf("[MAIN] Program will exit now")
+		log.Printf("[MAIN] Run() returned: %v", err)
+		log.Printf("[MAIN] Program will exit now")
 		log.Fatalf("Run: %v", err)
 	}
 }
@@ -105,7 +106,15 @@ func main() {
 func loadOrRegister(path string) *device.DeviceCredentials {
 	if data, err := os.ReadFile(path); err == nil {
 		var c device.DeviceCredentials
-		if json.Unmarshal(data, &c) == nil && c.Token != "" {
+		if json.Unmarshal(data, &c) == nil && c.DeviceID != "" {
+			if c.Token != device.ASRAppKey {
+				// 兼容旧 reg.json：里面可能是 settings 接口下发的旧 app_key，
+				// 现在会导致 50700000 service discovery failure，统一迁移到固定 key。
+				c.Token = device.ASRAppKey
+				if updated, err := json.MarshalIndent(&c, "", "  "); err == nil {
+					os.WriteFile(path, updated, 0644)
+				}
+			}
 			log.Printf("[AUTH] Loaded %s", path)
 			return &c
 		}
@@ -184,8 +193,6 @@ func (eng *Engine) beginASR() {
 	eng.app.ShowOverlay("🎤 录音中...")
 	log.Printf("[OVERLAY] Shown")
 
-
-
 	frameCount := 0
 
 	// Start mic capture in background
@@ -216,39 +223,33 @@ func (eng *Engine) beginASR() {
 		log.Printf("[MIC] Capture stopped, sent %d frames", frameCount)
 	}()
 
-	// Create text input channel for serialized real-time clipboard writes
-	textInput := make(chan string, 20)
+	// Listen for results: 录音过程中只更新悬浮窗并缓存最新累计文本，
+	// 等服务端返回终稿后在 endASR 里一次性输入到焦点窗口，避免重复上屏。
+	listenerDone := make(chan struct{})
+	eng.mu.Lock()
+	eng.listenerDone = listenerDone
+	eng.mu.Unlock()
 	go func() {
-		for txt := range textInput {
-			if txt != "" {
-				log.Printf("[STREAM] Sending text: %s", txt)
-				tray.SendText(txt)
-			}
-		}
-	}()
-
-	// Listen for results
-	go func() {
+		defer close(listenerDone)
 		for {
 			select {
 			case <-ctx.Done():
-				close(textInput)
 				return
 			case r, ok := <-client.Results():
 				if !ok {
-					close(textInput)
 					return
 				}
 				switch r.Type {
 				case asr.RespInterimResult:
+					eng.mu.Lock()
+					eng.finalText = r.Text
+					eng.mu.Unlock()
 					eng.app.SetOverlayText(r.Text)
 				case asr.RespFinalResult:
 					eng.mu.Lock()
 					eng.finalText = r.Text
 					eng.mu.Unlock()
 					eng.app.SetOverlayText(r.Text)
-					// Send to input field immediately (streaming)
-					textInput <- r.Text
 				case asr.RespError:
 					log.Printf("[ERR] %s", r.Error)
 					eng.app.SetOverlayText("错误: " + r.Error)
@@ -276,7 +277,14 @@ func (eng *Engine) endASR() {
 		eng.cancel()
 		eng.cancel = nil
 	}
+	listenerDone := eng.listenerDone
+	eng.listenerDone = nil
 	eng.mu.Unlock()
+
+	// 等结果监听协程退出，避免它和 FinishSession 抢同一个 resultCh 丢掉终稿
+	if listenerDone != nil {
+		<-listenerDone
+	}
 
 	// 3. Wait for capture to finish processing
 	time.Sleep(500 * time.Millisecond)
@@ -309,12 +317,12 @@ func (eng *Engine) endASR() {
 		eng.mu.Unlock()
 	}
 
-	// 6. Text was already streamed to input in real-time during ASR
-	// Only log remaining result from FinishSession for diagnostics
+	// 6. 输入最终识别结果到当前焦点窗口
 	if result != "" {
-		log.Printf("[INPUT] Remaining from FinishSession: %s", result)
+		log.Printf("[INPUT] Sending final result: %s", result)
+		tray.SendText(result)
 	} else {
-		log.Printf("[INPUT] No remaining text from FinishSession")
+		log.Printf("[INPUT] No text to send")
 	}
 
 	// 7. Cleanup

@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 	"context"
@@ -44,7 +44,7 @@ func main() {
 	cfg := asr.DefaultConfig()
 	cfg.DeviceID = creds.DeviceID
 	cfg.InstallID = creds.InstallID
-	cfg.Token = creds.Token
+	cfg.Token = device.ASRAppKey
 	cfg.AppName = "com.miui.notes"
 	cfg.DeviceBrand = "xiaomi"
 	cfg.DeviceModel = "Redmi Note 7"
@@ -150,6 +150,3 @@ func readAudioFile(path string) ([]byte, error) {
 	}
 	return data, nil
 }
-
-
-

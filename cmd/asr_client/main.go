@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
-	
+
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,23 +22,23 @@ import (
 )
 
 const (
-	DefaultURL    = "wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws"
-	AppKey        = "OrnqKvSSrs"
-	AppID         = "401734"
-	ProtoVersion  = "v2"
-	SampleRate    = 16000
-	Channels      = 1
-	FrameTimeMS   = 10
+	DefaultURL   = "wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws"
+	AppKey       = "OrnqKvSSrs"
+	AppID        = "401734"
+	ProtoVersion = "v2"
+	SampleRate   = 16000
+	Channels     = 1
+	FrameTimeMS  = 10
 )
 
 type ASRClient struct {
-	conn    *websocket.Conn
-	taskID  string
-	mu      sync.Mutex
-	seq     uint64
-	appName string
+	conn     *websocket.Conn
+	taskID   string
+	mu       sync.Mutex
+	seq      uint64
+	appName  string
 	deviceID string
-	done    chan struct{}
+	done     chan struct{}
 	OnResult func(result string, isFinal bool)
 	OnError  func(err error)
 }
@@ -98,19 +98,19 @@ func (c *ASRClient) handleMessage(raw []byte) {
 
 	switch fr.Event {
 	case "TaskStarted", "SessionStarted":
-		log.Printf("[SAMICORE] %s task=%s msg=%s", fr.Event, fr.TaskID, fr.MessageID)
+		log.Printf("[SAMICORE] %s task=%s request=%s", fr.Event, fr.TaskID, fr.RequestID)
 	case "SessionFinished":
 		log.Printf("[SAMICORE] SessionFinished task=%s", fr.TaskID)
 	default:
 		if fr.PayloadJSON != "" {
 			var result struct {
 				Results []struct {
-					Text          string  `json:"text"`
-					IsInterim     bool    `json:"is_interim"`
-					IsVADFinished bool    `json:"is_vad_finished"`
-					StreamASRFinish bool  `json:"stream_asr_finish"`
-					StartTime     float64 `json:"start_time"`
-					EndTime       float64 `json:"end_time"`
+					Text            string  `json:"text"`
+					IsInterim       bool    `json:"is_interim"`
+					IsVADFinished   bool    `json:"is_vad_finished"`
+					StreamASRFinish bool    `json:"stream_asr_finish"`
+					StartTime       float64 `json:"start_time"`
+					EndTime         float64 `json:"end_time"`
 				} `json:"results"`
 			}
 			if err := json.Unmarshal([]byte(fr.PayloadJSON), &result); err == nil && len(result.Results) > 0 {
@@ -142,41 +142,41 @@ func (c *ASRClient) StartTask(ctx context.Context) error {
 func (c *ASRClient) StartSession(ctx context.Context) error {
 	// Build session config JSON
 	extra := map[string]interface{}{
-		"app_name":          "com.example.goclient",
-		"app_version":       "1.0.0",
-		"did":               c.deviceID,
-		"device_model":      "GoClient",
-		"device_brand":      "generic",
-		"os":                "Windows",
-		"os_version":        "10",
-		"enable_asr_twopass":     true,
-		"enable_asr_threepass":   true,
-		"end_smooth_window_ms":   800,
-		"input_mode":             "tool",
-		"use_twopass_retry":      true,
-		"enable_print_chinese":   false,
-		"cell_compress_rate":     8,
-		"disable_user_words":     false,
-		"strong_ddc":             false,
-		"remove_space_between_han_num": false,
-		"remove_space_between_han_eng": false,
-		"s2a_send_enable":        false,
-		"s2a_send_commands":      []string{"帮我发送"},
-		"finish_wait_offline_time":    1000,
-		"offline_wait_online_time":    5000,
-		"max_wait_switch_offline_time": 1000,
+		"app_name":                          "com.example.goclient",
+		"app_version":                       "1.0.0",
+		"did":                               c.deviceID,
+		"device_model":                      "GoClient",
+		"device_brand":                      "generic",
+		"os":                                "Windows",
+		"os_version":                        "10",
+		"enable_asr_twopass":                true,
+		"enable_asr_threepass":              true,
+		"end_smooth_window_ms":              800,
+		"input_mode":                        "tool",
+		"use_twopass_retry":                 true,
+		"enable_print_chinese":              false,
+		"cell_compress_rate":                8,
+		"disable_user_words":                false,
+		"strong_ddc":                        false,
+		"remove_space_between_han_num":      false,
+		"remove_space_between_han_eng":      false,
+		"s2a_send_enable":                   false,
+		"s2a_send_commands":                 []string{"帮我发送"},
+		"finish_wait_offline_time":          1000,
+		"offline_wait_online_time":          5000,
+		"max_wait_switch_offline_time":      1000,
 		"offline_wait_online_interval_time": 5000,
 		"network_change": map[string]interface{}{
 			"switch_network_quality_threshold": 4,
 			"switch_network_rtt_threshold":     273,
 			"switch_network_ping_timeout":      2000,
 		},
-		"retry_server_code": []int{40100000, 40100004, 50000104, 50700000},
+		"retry_server_code":                    []int{40100000, 40100004, 50000104, 50700000},
 		"join_user_experience_improve_program": false,
-		"context": "",
-		"asr_params": `{"enable_global_tracking": true}`,
+		"context":                              "",
+		"asr_params":                           `{"enable_global_tracking": true}`,
 	}
-	
+
 	sessionJSON := map[string]interface{}{
 		"audio_info": map[string]interface{}{
 			"channel":     Channels,
@@ -185,9 +185,9 @@ func (c *ASRClient) StartSession(ctx context.Context) error {
 		},
 		"enable_punctuation":      true,
 		"enable_speech_rejection": false,
-		"extra": extra,
+		"extra":                   extra,
 	}
-	
+
 	raw, _ := json.Marshal(sessionJSON)
 	log.Printf("[SESSION] config size=%d bytes", len(raw))
 	return c.sendBinary(sami.EncodeStartSession(AppKey, c.taskID, raw))
@@ -199,7 +199,7 @@ func (c *ASRClient) SendAudio(ctx context.Context, pcm []byte, sampleRate int) e
 	if err != nil {
 		return fmt.Errorf("opus encode: %w", err)
 	}
-	
+
 	// Prevent audio payload from being larger than wire format
 	if len(opusData) > 32000 {
 		opusData = opusData[:32000]
@@ -207,8 +207,12 @@ func (c *ASRClient) SendAudio(ctx context.Context, pcm []byte, sampleRate int) e
 
 	seq := atomic.AddUint64(&c.seq, 1)
 	ts := time.Now().UnixMilli()
-	
-	frame := sami.EncodeTaskRequest(c.taskID, seq, ts, opusData)
+
+	frameState := sami.FrameStateMiddle
+	if seq == 1 {
+		frameState = sami.FrameStateFirst
+	}
+	frame := sami.EncodeTaskRequest(c.taskID, ts, frameState, opusData)
 	return c.sendBinary(frame)
 }
 
@@ -236,7 +240,7 @@ func main() {
 	}
 
 	mode := os.Args[1]
-	
+
 	deviceID := os.Getenv("ASR_DEVICE_ID")
 	if deviceID == "" {
 		deviceID = "go_client_" + uuid()[:8]
@@ -376,17 +380,17 @@ func encodeOpus(pcm []byte, sampleRate, channels int) ([]byte, error) {
 	// Placeholder: For now, attempt using opus library
 	// If opus library is not available, fall back to raw PCM
 	log.Printf("[OPUS] encoding %d bytes PCM @ %dHz %dch", len(pcm), sampleRate, channels)
-	
+
 	// When libopus is available via CGO, use:
 	// import "gopkg.in/hraban/opus.v2"
 	// enc, err := opus.NewEncoder(sampleRate, channels, opus.AppVoIP)
-	// 
+	//
 	// For now, just return the raw PCM wrapped in a basic frame
 	// In real implementation, replace with actual opus encoding
-	
+
 	// Opus frame header (simplified): TOC byte + frame length
 	// For real implementation, add opus import and encoding
-	
+
 	// Placeholder: encode minimal header + data
 	// In practice, we need real opus here
 	var buf bytes.Buffer
@@ -395,11 +399,13 @@ func encodeOpus(pcm []byte, sampleRate, channels int) ([]byte, error) {
 	// Frame length (variable length for CBR)
 	// Placeholder: write actual encoded opus data here
 	buf.Write(pcm[:min(len(pcm), 32000)])
-	
+
 	return buf.Bytes(), nil
 }
 
 func min(a, b int) int {
-	if a < b { return a }
+	if a < b {
+		return a
+	}
 	return b
 }

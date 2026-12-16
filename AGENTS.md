@@ -11,16 +11,16 @@ This project is a Go 1.24 module (`online_asr_go`) with no external build depend
 ├── device/               # Device registration and token retrieval
 ├── mic/                  # Win32 waveIn microphone capture
 ├── opusenc/              # Opus encoding via syscall to opus.dll
+│   └── opus.dll          # Embedded via //go:embed
 ├── sami/                 # SAMI wire-protocol encode/decode
 ├── tray/                 # Windows UI (overlay, hotkey, clipboard paste)
 ├── go.mod / go.sum
 ├── config.json           # Hotkey configuration
 ├── build.bat             # Windows build script
-├── doubaoime.exe         # Prebuilt binary (tracked in git)
-└── opus.dll              # Embedded via //go:embed in opusenc/dll.go
+└── doubaoime.exe         # Prebuilt binary (tracked in git)
 ```
 
-Source files currently reside at the repository root. Moving them into the canonical `cmd/` and package directories listed above is the recommended next step.
+Auxiliary development commands live under `cmd/` (`asr_client`, `decode_frames`, `mictest`, `pcm_test`, `register`, `transcribe`).
 
 ## Build, Test, and Development Commands
 
