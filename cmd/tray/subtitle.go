@@ -571,6 +571,8 @@ func (r *subtitleRun) requestStop(status string, level tray.OverlayLevel) {
 		if translator != nil {
 			// 停止时保留当前最优显示文本（已翻译部分 + 未翻译 fallback）供复制/显示。
 			full = translator.Display()
+		} else {
+			full = formatSubtitleLines(full)
 		}
 		r.mu.Unlock()
 		if translator != nil {
@@ -636,12 +638,16 @@ func (r *subtitleRun) refreshDisplay() {
 	full := r.text.full()
 	if r.translator != nil {
 		full = r.translator.Display()
+	} else {
+		full = formatSubtitleLines(full)
 	}
 	r.mu.Unlock()
 	r.pushDisplay(full)
 }
 
-func (r *subtitleRun) applySegmentResult(text string) {
+// applyOptimizedSegmentResult 仅接收服务端优化后的整句结果（非流式优化结果或终稿），
+// 用整体替换源缓冲并刷新分行显示/翻译。
+func (r *subtitleRun) applyOptimizedSegmentResult(text string) {
 	r.mu.Lock()
 	full := r.text.setSegment(text)
 	if r.translator != nil {
@@ -1030,8 +1036,13 @@ func (r *subtitleRun) handleResult(cs *subtitleConnState, res asr.ASRResult) boo
 			return false
 		}
 		cs.gotResult = true
-		cs.gotFinal = res.Type == asr.RespFinalResult
-		r.applySegmentResult(res.Text)
+		// 实时字幕只展示/翻译服务端优化后的整句（extra.nonstream_result 或终稿），
+		// 忽略流式中间态，避免识别文字不断改写导致字幕来回跳动。
+		if !res.Optimized && res.Type != asr.RespFinalResult {
+			return false
+		}
+		cs.gotFinal = true
+		r.applyOptimizedSegmentResult(res.Text)
 	case asr.RespError:
 		log.Printf("[SUB][ERR] %s", res.Error)
 		cs.lastErr = errors.New(res.Error)

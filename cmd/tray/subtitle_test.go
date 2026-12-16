@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"online_asr_go/asr"
 	"online_asr_go/mic"
 	"online_asr_go/store"
 	"online_asr_go/tray"
@@ -237,6 +238,63 @@ func TestTailWindowDoesNotSplitUTF8(t *testing.T) {
 	}
 	if !strings.HasPrefix(got, "汉") {
 		t.Fatalf("unexpected prefix")
+	}
+}
+
+func TestSubtitleHandleResultOnlyUsesOptimizedResults(t *testing.T) {
+	eng := &Engine{app: tray.NewApp()}
+	run := newSubtitleRun(eng)
+	t.Cleanup(func() {
+		run.cancel()
+		run.captureCancel()
+		run.stopCancel()
+	})
+	cs := &subtitleConnState{}
+
+	// 普通流式中间态：连接仍算收到数据，但字幕缓冲/翻译/显示都不更新。
+	if run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello", IsFinal: false, Optimized: false}) {
+		t.Fatal("plain interim result should not trigger reconnect")
+	}
+	if !cs.gotResult {
+		t.Fatal("streaming interim should still mark gotResult for connection health")
+	}
+	if got := run.currentSegment(); got != "" {
+		t.Fatalf("segment after plain interim = %q, want empty", got)
+	}
+	if cs.gotFinal {
+		t.Fatal("plain interim should not mark gotFinal")
+	}
+
+	// 服务端优化后的非流式结果：虽然 is_interim=true (Type=Interim)，但必须更新字幕。
+	if run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello World.", IsFinal: false, Optimized: true}) {
+		t.Fatal("optimized result should not trigger reconnect")
+	}
+	if got := run.currentSegment(); got != "Hello World." {
+		t.Fatalf("segment after optimized result = %q, want %q", got, "Hello World.")
+	}
+	if !cs.gotFinal {
+		t.Fatal("optimized result should mark gotFinal")
+	}
+
+	// 优化后紧接着到来的流式中间态不能覆盖已显示的优化文本。
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello World. Today is", IsFinal: false, Optimized: false})
+	if got := run.currentSegment(); got != "Hello World." {
+		t.Fatalf("segment overwritten by plain interim = %q, want %q", got, "Hello World.")
+	}
+
+	// VAD 终稿更新字幕；终稿即使未显式标记 Optimized 也按优化结果接受。
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespFinalResult, Text: "Hello World. Today is a nice day.", IsFinal: true})
+	if got := run.currentSegment(); got != "Hello World. Today is a nice day." {
+		t.Fatalf("segment after final = %q", got)
+	}
+	if !cs.gotFinal {
+		t.Fatal("final result should mark gotFinal")
+	}
+
+	// 空文本忽略。
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "", Optimized: true})
+	if got := run.currentSegment(); got != "Hello World. Today is a nice day." {
+		t.Fatalf("empty result changed segment: %q", got)
 	}
 }
 

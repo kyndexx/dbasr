@@ -35,7 +35,11 @@ type ASRResult struct {
 	Type    ResponseType
 	Text    string
 	IsFinal bool
-	Error   string
+	// Optimized 为 true 表示该结果是服务端优化/定稿后的文本：
+	// 包括 extra.nonstream_result=true 的优化非流式结果，以及终稿（VAD 终稿或旧版终稿）。
+	// 字幕模式只展示/翻译 Optimized 的结果；普通流式中间结果（is_interim=true 且无 nonstream_result）为 false。
+	Optimized bool
+	Error     string
 	// ConnID 标识产生该结果的连接代次，用于丢弃旧连接残留事件。
 	ConnID uint64
 }
@@ -464,6 +468,10 @@ func (c *Client) handleMessage(gen uint64, raw []byte) {
 				Text          string `json:"text"`
 				IsInterim     *bool  `json:"is_interim"`
 				IsVADFinished *bool  `json:"is_vad_finished"`
+				Extra         struct {
+					NonstreamResult bool `json:"nonstream_result"`
+					SeqID           int  `json:"seq_id"`
+				} `json:"extra"`
 			} `json:"results"`
 			Extra struct {
 				PacketNumber int  `json:"packet_number"`
@@ -493,11 +501,15 @@ func (c *Client) handleMessage(gen uint64, raw []byte) {
 		// 中途的 three-pass/nonstream 结果虽然文本已定稿，仍会随下一句被
 		// 重新加标点，不能当成最终结果提交。
 		isFinal := !isInterim && (isVADFinished || r.IsVADFinished == nil)
+		// Optimized 标识服务端优化后的结果（供字幕模式只展示/翻译优化文本）：
+		// 终稿或 extra.nonstream_result=true 的优化非流式结果；优化非流式结果
+		// （is_interim=true）仍可能被下一句修正，因此不改变 isFinal 语义。
+		optimized := isFinal || r.Extra.NonstreamResult
 		if isFinal {
 			log.Printf("[FINAL] %d chars", len([]rune(r.Text)))
-			c.pushResult(ASRResult{Type: RespFinalResult, Text: r.Text, IsFinal: true, ConnID: gen})
+			c.pushResult(ASRResult{Type: RespFinalResult, Text: r.Text, IsFinal: true, Optimized: optimized, ConnID: gen})
 		} else {
-			c.pushResult(ASRResult{Type: RespInterimResult, Text: r.Text, IsFinal: false, ConnID: gen})
+			c.pushResult(ASRResult{Type: RespInterimResult, Text: r.Text, IsFinal: false, Optimized: optimized, ConnID: gen})
 		}
 	}
 }

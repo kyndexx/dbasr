@@ -17,7 +17,10 @@ const (
 	subtitleTranslateRetryBase   = time.Second
 	subtitleTranslateRetryMax    = 4 * time.Second
 	subtitleTranslateMaxAttempts = 4
-	subtitleTranslateCacheLimit  = 2048
+
+	// 活跃窗口只保留最近 4 行（悬浮窗默认显示 3 行 + 1 行进入缓冲），
+	// 只有窗口内的句子才会被调度翻译，滚出窗口的缓存/失败状态会被清理。
+	subtitleTranslateActiveLines = 4
 
 	// 中文字符占非空白字符比例低于该阈值且包含非中文文字时才翻译。
 	subtitleChineseRatioThreshold = 0.15
@@ -258,6 +261,22 @@ func splitSubtitleSegments(source string) []subtitleTextSegment {
 	return out
 }
 
+// formatSubtitleLines 把累计源文本按句子核心切成一行一句的显示文本：
+// 去除每句前后的空白、跳过空片段，句间以单个换行符连接，无首尾空白/末尾换行。
+func formatSubtitleLines(source string) string {
+	if source == "" {
+		return ""
+	}
+	segs := splitSubtitleSegments(source)
+	cores := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		if seg.core != "" {
+			cores = append(cores, seg.core)
+		}
+	}
+	return strings.Join(cores, "\n")
+}
+
 // isSubtitleDecimalOrDomainDot 判断点号是否夹在两个数字/字母之间（如 3.14、v1.2）。
 func isSubtitleDecimalOrDomainDot(source string, dotIdx, afterDot int) bool {
 	if dotIdx == 0 || afterDot >= len(source) {
@@ -283,11 +302,20 @@ type subtitleTranslatePlan struct {
 	keys []string
 }
 
+// subtitleDisplayLine 记录当前源文本中的一行字幕（一个句子核心）及其显示文本。
+// text 可以是译文 fallback，也可以是原文；完整行记录用于“复制全部字幕”。
+type subtitleDisplayLine struct {
+	source   string
+	text     string
+	complete bool
+}
+
 // subtitleTranslation 在独立 goroutine 中异步调度字幕翻译：
 //   - 不阻塞 ASR 主循环，同一时间最多 1 个 in-flight 请求；
 //   - 已完成句子立即翻译并批量发送，未完成尾部等待防抖稳定；
-//   - 按源片段精确缓存译文，ASR 修订/尾部增长只翻译新增或变化部分；
-//   - 只接受仍存在于当前源文本中的片段译文，旧响应不会覆盖新字幕；
+//   - 一行一句显示，按行记录保留完整显示历史；
+//   - 按源片段精确缓存译文，ASR 修订/尾部增长时复用旧行译文 fallback，不闪回英文；
+//   - 只调度/缓存最近 subtitleTranslateActiveLines 行，滚出窗口的句子不再重复翻译；
 //   - 失败/空译文保留原文 fallback，按退避安静重试，最多 maxAttempts 次。
 type subtitleTranslation struct {
 	client   subtitleTranslatorClient
@@ -306,6 +334,7 @@ type subtitleTranslation struct {
 	source            string
 	version           uint64
 	updatedAt         time.Time
+	lines             []subtitleDisplayLine
 	cache             map[string]string
 	failures          map[string]subtitleTranslateFailure
 	lastDisplay       string
@@ -361,7 +390,7 @@ func (t *subtitleTranslation) wakeWorker() {
 	}
 }
 
-// Update 更新当前完整源文本，立即返回可显示的文本（已缓存译文 + 未翻译部分原文 fallback），
+// Update 更新当前完整源文本，立即返回可显示的文本（一行一句，已缓存译文 + 未翻译/修订行旧译文 fallback），
 // 并唤醒后台 worker 调度新的翻译请求。该方法不做任何网络 I/O。
 func (t *subtitleTranslation) Update(source string) string {
 	t.mu.Lock()
@@ -370,8 +399,10 @@ func (t *subtitleTranslation) Update(source string) string {
 		t.source = source
 		t.version++
 		t.updatedAt = time.Now()
+		t.syncLinesLocked()
+		t.pruneInactiveLocked()
 	}
-	display := t.renderLocked(t.source)
+	display := t.renderLocked()
 	t.lastDisplay = display
 	t.mu.Unlock()
 	if changed {
@@ -380,11 +411,11 @@ func (t *subtitleTranslation) Update(source string) string {
 	return display
 }
 
-// Display 返回当前源文本对应的最新可显示文本（译文优先，未翻译/失败段落退回原文）。
+// Display 返回当前行记录对应的最新可显示文本（译文优先，未翻译/失败段落退回原文）。
 func (t *subtitleTranslation) Display() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.renderLocked(t.source)
+	return t.renderLocked()
 }
 
 // Stop 取消后台 worker 及在途请求，不等待退出；缓存与当前文本保留供显示/复制。
@@ -441,113 +472,178 @@ func subtitleCommonPrefix(a, b []rune) int {
 	return i
 }
 
-// lookupTranslationLocked 先精确匹配，再寻找旧缓存中的相近源片段：
-// 已经翻译过的句子/尾部在 ASR 继续修订、增词或改标点时，先沿用上一版译文，
-// 等新译文返回后再替换，避免字幕在中文和英文原文之间来回跳。
-func (t *subtitleTranslation) lookupTranslationLocked(core string) (string, bool) {
-	if tr, ok := t.cache[core]; ok && tr != "" {
-		return tr, true
+// subtitleFuzzyMatchScore 计算两个归一化文本的同源程度：
+// 只有互为前缀或共同前缀比例 >= 0.72 才算同一句的修订版本。
+func subtitleFuzzyMatchScore(oldNorm, newNorm []rune) (float64, int, bool) {
+	if len(oldNorm) < 2 || len(newNorm) < 2 {
+		return 0, 0, false
 	}
-	newNorm := subtitleNormForMatch(core)
-	if len(newNorm) < 2 {
-		return "", false
+	common := subtitleCommonPrefix(oldNorm, newNorm)
+	if common < 2 {
+		return 0, 0, false
 	}
-	bestTrans := ""
-	bestScore := -1.0
-	bestCommon := -1
-	for key, tr := range t.cache {
-		if tr == "" {
-			continue
-		}
-		oldNorm := subtitleNormForMatch(key)
-		if len(oldNorm) < 2 {
-			continue
-		}
-		common := subtitleCommonPrefix(oldNorm, newNorm)
-		if common < 2 {
-			continue
-		}
-		minLen := len(oldNorm)
-		if len(newNorm) < minLen {
-			minLen = len(newNorm)
-		}
-		ratio := float64(common) / float64(minLen)
-		isPrefix := common == minLen
-		// 只有明显同源（一方是另一方前缀，或前缀重合度很高）才复用旧译文。
-		if !isPrefix && ratio < 0.72 {
-			continue
-		}
-		score := ratio
-		if isPrefix {
-			score += 1.0
-		}
-		if score > bestScore || (score == bestScore && common > bestCommon) {
-			bestScore = score
-			bestCommon = common
-			bestTrans = tr
-		}
+	minLen := len(oldNorm)
+	if len(newNorm) < minLen {
+		minLen = len(newNorm)
 	}
-	if bestTrans == "" {
-		return "", false
+	ratio := float64(common) / float64(minLen)
+	isPrefix := common == minLen
+	// 只有明显同源（一方是另一方前缀，或前缀重合度很高）才复用旧译文。
+	if !isPrefix && ratio < 0.72 {
+		return 0, 0, false
 	}
-	return bestTrans, true
+	score := ratio
+	if isPrefix {
+		score += 1.0
+	}
+	return score, common, true
 }
 
-func (t *subtitleTranslation) renderLocked(source string) string {
-	if source == "" || !subtitleNeedsChineseTranslation(source) {
-		return source
+// syncLinesLocked 把当前源文本切成的句子核心与上一版行记录对齐：
+// 精确同源直接复用译文；忽略大小写/空白/标点的模糊同源（前缀或高前缀重合度）
+// 在修订/尾部增长时复用旧行译文作为 fallback；新句子以原文作为初始显示；
+// 源文本中已移除的句子从行记录中删除。不需要中文翻译的行始终显示原文核心。
+func (t *subtitleTranslation) syncLinesLocked() {
+	rawSegs := splitSubtitleSegments(t.source)
+	segs := make([]subtitleTextSegment, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		if seg.core != "" {
+			segs = append(segs, seg)
+		}
 	}
-	segs := splitSubtitleSegments(source)
 	if len(segs) == 0 {
-		return source
+		t.lines = nil
+		return
 	}
-	var b strings.Builder
-	b.Grow(len(source))
-	for _, seg := range segs {
-		b.WriteString(seg.lead)
-		out := seg.core
-		if seg.core != "" && subtitleNeedsChineseTranslation(seg.core) {
-			if tr, ok := t.lookupTranslationLocked(seg.core); ok {
-				out = tr
+	used := make([]bool, len(t.lines))
+	matched := make([]bool, len(segs))
+	newLines := make([]subtitleDisplayLine, len(segs))
+
+	// 第一轮：精确同源优先匹配，避免修订后的相似句子抢走未改动句子的译文。
+	for i, seg := range segs {
+		newLines[i] = subtitleDisplayLine{source: seg.core, text: seg.core, complete: seg.complete}
+		for j, prev := range t.lines {
+			if used[j] || prev.source != seg.core {
+				continue
+			}
+			used[j] = true
+			matched[i] = true
+			if subtitleNeedsChineseTranslation(seg.core) {
+				newLines[i].text = prev.text
+			}
+			break
+		}
+	}
+
+	// 第二轮：对未精确匹配的待翻译句子做模糊匹配，沿用旧行译文 fallback。
+	for i, seg := range segs {
+		if matched[i] || !subtitleNeedsChineseTranslation(seg.core) {
+			continue
+		}
+		newNorm := subtitleNormForMatch(seg.core)
+		bestJ := -1
+		bestScore := -1.0
+		bestCommon := -1
+		for j, prev := range t.lines {
+			if used[j] {
+				continue
+			}
+			oldNorm := subtitleNormForMatch(prev.source)
+			score, common, ok := subtitleFuzzyMatchScore(oldNorm, newNorm)
+			if !ok {
+				continue
+			}
+			if score > bestScore || (score == bestScore && common > bestCommon) {
+				bestScore = score
+				bestCommon = common
+				bestJ = j
 			}
 		}
-		b.WriteString(out)
-		b.WriteString(seg.tail)
+		if bestJ >= 0 {
+			used[bestJ] = true
+			matched[i] = true
+			prev := t.lines[bestJ]
+			// 仅当旧行确实有译文（显示文本不同于源）时才沿用，避免把未翻译的
+			// 旧英文前缀当成新句子的 fallback。
+			if prev.text != prev.source {
+				newLines[i].text = prev.text
+				// 仅大小写/标点/空格变化时视为同一句：沿用缓存译文，不再重复请求，
+				// 避免译文在“你好世界”与“你好，世界”之间来回变化。
+				oldNorm := subtitleNormForMatch(prev.source)
+				if len(oldNorm) == len(newNorm) && subtitleCommonPrefix(oldNorm, newNorm) == len(oldNorm) {
+					t.cache[seg.core] = prev.text
+				}
+			}
+		}
+	}
+	t.lines = newLines
+}
+
+func (t *subtitleTranslation) renderLocked() string {
+	if len(t.lines) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, line := range t.lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line.text)
 	}
 	return b.String()
 }
 
-func (t *subtitleTranslation) currentTranslatableSegmentsLocked() map[string]bool {
-	set := make(map[string]bool)
-	if t.source == "" || !subtitleNeedsChineseTranslation(t.source) {
-		return set
+func (t *subtitleTranslation) activeLineStartLocked() int {
+	if len(t.lines) <= subtitleTranslateActiveLines {
+		return 0
 	}
-	for _, seg := range splitSubtitleSegments(t.source) {
-		if seg.core != "" && subtitleNeedsChineseTranslation(seg.core) {
-			set[seg.core] = true
+	return len(t.lines) - subtitleTranslateActiveLines
+}
+
+func (t *subtitleTranslation) activeLineSourceSetLocked() map[string]bool {
+	set := make(map[string]bool)
+	start := t.activeLineStartLocked()
+	for _, line := range t.lines[start:] {
+		if line.source != "" {
+			set[line.source] = true
+		}
+	}
+	return set
+}
+
+func (t *subtitleTranslation) activeTranslatableSourceSetLocked() map[string]bool {
+	set := make(map[string]bool)
+	start := t.activeLineStartLocked()
+	for _, line := range t.lines[start:] {
+		if line.source != "" && subtitleNeedsChineseTranslation(line.source) {
+			set[line.source] = true
 		}
 	}
 	return set
 }
 
 func (t *subtitleTranslation) currentCoreSetLocked() map[string]bool {
-	set := make(map[string]bool)
-	for _, seg := range splitSubtitleSegments(t.source) {
-		if seg.core != "" {
-			set[seg.core] = true
+	set := make(map[string]bool, len(t.lines))
+	for _, line := range t.lines {
+		if line.source != "" {
+			set[line.source] = true
 		}
 	}
 	return set
 }
 
-func (t *subtitleTranslation) pruneCacheLocked() {
-	if len(t.cache) <= subtitleTranslateCacheLimit {
-		return
-	}
-	current := t.currentCoreSetLocked()
+// pruneInactiveLocked 只保留活跃窗口内行对应的翻译缓存与失败状态；
+// 滚出窗口的旧行仍保留行记录里的译文供完整 Display/复制全部使用。
+func (t *subtitleTranslation) pruneInactiveLocked() {
+	active := t.activeLineSourceSetLocked()
 	for key := range t.cache {
-		if !current[key] {
+		if !active[key] {
 			delete(t.cache, key)
+		}
+	}
+	for key := range t.failures {
+		if !active[key] {
+			delete(t.failures, key)
 		}
 	}
 }
@@ -574,18 +670,15 @@ func (t *subtitleTranslation) markFailureLocked(key string, now time.Time) {
 	t.failures[key] = f
 }
 
-// planLocked 计算当前可立即发送的待翻译片段及下一次需要唤醒的等待时间。
+// planLocked 计算当前活跃窗口内可立即发送的待翻译片段及下一次需要唤醒的等待时间。
 // 返回的 wait < 0 表示当前没有待翻译任务，只需等待新的 Update。
 func (t *subtitleTranslation) planLocked(now time.Time) (subtitleTranslatePlan, time.Duration) {
-	if t.source == "" || !subtitleNeedsChineseTranslation(t.source) {
-		return subtitleTranslatePlan{}, -1
-	}
-	segs := splitSubtitleSegments(t.source)
+	start := t.activeLineStartLocked()
 	var keys []string
 	seen := make(map[string]bool)
 	wait := time.Duration(-1)
-	for _, seg := range segs {
-		core := seg.core
+	for _, line := range t.lines[start:] {
+		core := line.source
 		if core == "" || !subtitleNeedsChineseTranslation(core) {
 			continue
 		}
@@ -597,7 +690,7 @@ func (t *subtitleTranslation) planLocked(now time.Time) (subtitleTranslatePlan, 
 			continue
 		}
 		var eligible time.Time
-		if seg.complete {
+		if line.complete {
 			eligible = t.updatedAt
 		} else {
 			eligible = t.updatedAt.Add(t.debounce)
@@ -708,44 +801,110 @@ func (t *subtitleTranslation) execute(plan subtitleTranslatePlan) {
 		t.mu.Unlock()
 		return
 	}
-	current := t.currentTranslatableSegmentsLocked()
+	active := t.activeTranslatableSourceSetLocked()
 	if err != nil {
 		// 轮换/重连触发的主动取消不算失败、不消耗重试次数，立即按最新目标重新调度。
 		if !internalCanceled {
 			for _, key := range plan.keys {
-				if current[key] {
+				if active[key] {
 					t.markFailureLocked(key, now)
 				}
 			}
+			t.pruneInactiveLocked()
 		}
 		t.mu.Unlock()
 		return
 	}
 	if len(results) != len(plan.keys) {
 		for _, key := range plan.keys {
-			if current[key] {
+			if active[key] {
 				t.markFailureLocked(key, now)
 			}
 		}
+		t.pruneInactiveLocked()
 		t.mu.Unlock()
 		return
 	}
+
+	translations := make([]string, len(plan.keys))
 	for i, key := range plan.keys {
 		tr := strings.TrimSpace(results[i])
+		translations[i] = tr
 		if tr == "" {
-			if current[key] {
+			if active[key] {
 				t.markFailureLocked(key, now)
 			}
 			continue
 		}
 		// 即使源文本刚刚修订、该 key 已不在当前文本中，也保留译文作为
-		// 相似新片段的 fallback（lookupTranslationLocked 只用于同源片段），
-		// 避免旧请求返回前已翻译内容回退成英文。
+		// 相似新片段的 fallback；随后 prune 会清理不再属于活跃窗口的条目。
 		t.cache[key] = tr
 		delete(t.failures, key)
 	}
-	t.pruneCacheLocked()
-	display := t.renderLocked(t.source)
+
+	currentSources := t.currentCoreSetLocked()
+	for i, key := range plan.keys {
+		tr := translations[i]
+		if tr == "" {
+			continue
+		}
+		// 精确匹配当前行：应用译文。
+		for li := range t.lines {
+			if t.lines[li].source == key && subtitleNeedsChineseTranslation(t.lines[li].source) {
+				t.lines[li].text = tr
+			}
+		}
+	}
+
+	// 处理在途期间源句被修订的旧响应（key 已不在当前行中）：
+	// 仅当目标行还没有自己源文本的精确缓存译文时，把旧译文作为模糊同源行的
+	// fallback，避免等待新译文期间闪回英文；不相关的旧响应不会泄漏到显示中。
+	type staleTrans struct {
+		norm []rune
+		text string
+	}
+	var stale []staleTrans
+	for i, key := range plan.keys {
+		tr := translations[i]
+		if tr == "" || currentSources[key] {
+			continue
+		}
+		norm := subtitleNormForMatch(key)
+		if len(norm) < 2 {
+			continue
+		}
+		stale = append(stale, staleTrans{norm: norm, text: tr})
+	}
+	if len(stale) > 0 {
+		for li := range t.lines {
+			line := &t.lines[li]
+			if !subtitleNeedsChineseTranslation(line.source) {
+				continue
+			}
+			if cached, ok := t.cache[line.source]; ok && cached != "" {
+				continue
+			}
+			lineNorm := subtitleNormForMatch(line.source)
+			bestScore := 0.0
+			bestText := ""
+			for _, st := range stale {
+				score, _, ok := subtitleFuzzyMatchScore(st.norm, lineNorm)
+				if !ok {
+					continue
+				}
+				if bestText == "" || score > bestScore {
+					bestScore = score
+					bestText = st.text
+				}
+			}
+			if bestText != "" {
+				line.text = bestText
+			}
+		}
+	}
+
+	t.pruneInactiveLocked()
+	display := t.renderLocked()
 	if display != t.lastDisplay {
 		t.lastDisplay = display
 		emit = true
