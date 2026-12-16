@@ -26,6 +26,7 @@ var (
 	procGdipDeleteBrush          = gdiplusDLL.NewProc("GdipDeleteBrush")
 	procGdipSetTextRenderingHint = gdiplusDLL.NewProc("GdipSetTextRenderingHint")
 	procGdipDrawString           = gdiplusDLL.NewProc("GdipDrawString")
+	procGdipMeasureString        = gdiplusDLL.NewProc("GdipMeasureString")
 
 	gdipOnce  sync.Once
 	gdipToken uintptr
@@ -118,6 +119,59 @@ func drawMaskTextGdip(hdc uintptr, text string, rw, rh int, single bool) bool {
 		brush,
 	)
 	return int32(st) == 0
+}
+
+// measureMaskTextGdip 用与绘制相同的 GDI+ 字体/StringFormat 测量文字所需尺寸，
+// 避免继续沿用 GDI 度量导致 GDI+ 最后一两个字符被布局矩形裁掉。
+func measureMaskTextGdip(hdc uintptr, text string, layoutW float32, single bool) (float32, float32, bool) {
+	if hdc == 0 || layoutW <= 0 || !ensureGdiplus() {
+		return 0, 0, false
+	}
+	u := utf16Units(text)
+	if len(u) == 0 {
+		return 0, 0, false
+	}
+	var gfx uintptr
+	if st, _, _ := procGdipCreateFromHDC.Call(hdc, uintptr(unsafe.Pointer(&gfx))); int32(st) != 0 || gfx == 0 {
+		return 0, 0, false
+	}
+	defer procGdipDeleteGraphics.Call(gfx)
+
+	var gpFont uintptr
+	if st, _, _ := procGdipCreateFontFromDC.Call(hdc, uintptr(unsafe.Pointer(&gpFont))); int32(st) != 0 || gpFont == 0 {
+		return 0, 0, false
+	}
+	defer procGdipDeleteFont.Call(gpFont)
+
+	var attrs uintptr
+	if single {
+		attrs = 0x1000 // StringFormatFlagsNoWrap
+	}
+	var format uintptr
+	if st, _, _ := procGdipCreateStringFormat.Call(attrs, 0, uintptr(unsafe.Pointer(&format))); int32(st) != 0 || format == 0 {
+		return 0, 0, false
+	}
+	defer procGdipDeleteStringFormat.Call(format)
+
+	layout := gdiplusRectF{X: 0, Y: 0, W: layoutW, H: 8192}
+	var box gdiplusRectF
+	var fitted int32
+	var lines int32
+	st, _, _ := procGdipMeasureString.Call(
+		gfx,
+		uintptr(unsafe.Pointer(&u[0])),
+		uintptr(len(u)),
+		gpFont,
+		uintptr(unsafe.Pointer(&layout)),
+		format,
+		uintptr(unsafe.Pointer(&box)),
+		uintptr(unsafe.Pointer(&fitted)),
+		uintptr(unsafe.Pointer(&lines)),
+	)
+	if int32(st) != 0 || box.W <= 0 || box.H <= 0 {
+		return 0, 0, false
+	}
+	return box.W, box.H, true
 }
 
 // —— Win32 结构（用于分层窗口与像素合成） ——
@@ -362,6 +416,33 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 		return nil
 	}
 	single := flags&DT_SINGLELINE != 0
+
+	// 2x 超采样渲染文字 mask，再盒式降采样，配合 GDI+ 矢量抗锯齿绘制。
+	const ss = 2
+	renderFont := font
+	scale := 1
+	if spec, ok := a.fontSpecFor(font); ok {
+		face := utf16Ptr(spec.face)
+		if sf := createUIFont(spec.height*ss, spec.weight, spec.charset, face); sf != 0 {
+			renderFont = sf
+			scale = ss
+			defer procDeleteObject.Call(sf)
+		}
+	}
+
+	hdc, _, _ := procCreateCompatibleDC.Call(0)
+	if hdc == 0 {
+		return nil
+	}
+	defer procDeleteDC.Call(hdc)
+	oldFont, _, _ := procSelectObject.Call(hdc, renderFont)
+	defer func() {
+		if oldFont != 0 {
+			procSelectObject.Call(hdc, oldFont)
+		}
+	}()
+
+	// 先用 GDI 度量作为兜底尺寸
 	measureW := width
 	if single {
 		measureW = 0
@@ -379,30 +460,39 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 		mw += 2
 	}
 
-	// 2x 超采样渲染文字 mask，再盒式降采样，明显改善小字号中文/字母的边缘锯齿。
-	const ss = 2
-	renderFont := font
-	scale := 1
-	if spec, ok := a.fontSpecFor(font); ok {
-		face := utf16Ptr(spec.face)
-		if sf := createUIFont(spec.height*ss, spec.weight, spec.charset, face); sf != 0 {
-			renderFont = sf
-			scale = ss
-			defer procDeleteObject.Call(sf)
-			if single {
-				r2 := a.measureTextRect(sf, text, 0, flags)
-				mw = (int(r2.Right-r2.Left)+ss-1)/ss + 2
-				mh = (int(r2.Bottom-r2.Top) + ss - 1) / ss
-			} else {
-				w2 := width * ss
-				if w2 <= 0 {
-					w2 = int32(mw * ss)
+	usedGdip := false
+	if scale > 1 && ensureGdiplus() {
+		if single {
+			boxW, boxH, ok := measureMaskTextGdip(hdc, text, 100000, true)
+			if ok {
+				natural := (int(math.Ceil(float64(boxW))) + scale - 1) / scale
+				if natural < 1 {
+					natural = 1
 				}
-				r2 := a.measureTextRect(sf, text, w2, flags)
-				mh = (int(r2.Bottom-r2.Top) + ss - 1) / ss
+				mw = natural + 2
+				mh = (int(math.Ceil(float64(boxH))) + scale - 1) / scale
+				if mh < 1 {
+					mh = 1
+				}
+				usedGdip = true
 			}
-			if mw <= 0 || mh <= 0 {
-				return nil
+		} else {
+			w2 := int(width) * scale
+			if w2 <= 0 {
+				w2 = mw * scale
+			}
+			boxW, boxH, ok := measureMaskTextGdip(hdc, text, float32(w2), false)
+			if ok {
+				if width > 0 {
+					mw = int(width)
+				} else {
+					mw = (int(math.Ceil(float64(boxW))) + scale - 1) / scale
+				}
+				mh = (int(math.Ceil(float64(boxH))) + scale - 1) / scale
+				if mh < 1 {
+					mh = 1
+				}
+				usedGdip = true
 			}
 		}
 	}
@@ -414,10 +504,6 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 	}
 	rw, rh := mw*scale, mh*scale
 
-	hdc, _, _ := procCreateCompatibleDC.Call(0)
-	if hdc == 0 {
-		return nil
-	}
 	var bmi BITMAPINFO
 	bmi.Header.BiSize = uint32(unsafe.Sizeof(BITMAPINFOHEADER{}))
 	bmi.Header.BiWidth = int32(rw)
@@ -431,7 +517,6 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 		if hBmp != 0 {
 			procDeleteObject.Call(hBmp)
 		}
-		procDeleteDC.Call(hdc)
 		return nil
 	}
 	oldBmp, _, _ := procSelectObject.Call(hdc, hBmp)
@@ -439,9 +524,8 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 	for i := range raw {
 		raw[i] = 0
 	}
-	oldFont, _, _ := procSelectObject.Call(hdc, renderFont)
-	// 优先用 GDI+ 矢量抗锯齿绘制，失败再回退 GDI DrawTextW
-	if !drawMaskTextGdip(hdc, text, rw, rh, single) {
+	drewGdip := usedGdip && drawMaskTextGdip(hdc, text, rw, rh, single)
+	if !drewGdip {
 		procSetBkMode.Call(hdc, TRANSPARENT)
 		procSetTextColor.Call(hdc, 0x00FFFFFF)
 		u := utf16Units(text)
@@ -449,9 +533,6 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 			tr := RECT{Left: 0, Top: 0, Right: int32(rw), Bottom: int32(rh)}
 			procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)), uintptr(unsafe.Pointer(&tr)), flags)
 		}
-	}
-	if oldFont != 0 {
-		procSelectObject.Call(hdc, oldFont)
 	}
 	if oldBmp != 0 {
 		procSelectObject.Call(hdc, oldBmp)
@@ -487,7 +568,6 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 		}
 	}
 	procDeleteObject.Call(hBmp)
-	procDeleteDC.Call(hdc)
 	return m
 }
 
