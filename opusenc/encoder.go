@@ -2,6 +2,7 @@ package opusenc
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -10,23 +11,19 @@ import (
 var (
 	opusOnce    sync.Once
 	opusLoadErr error
-	opusDLL     *syscall.LazyDLL
-
-	procEncoderCreate  *syscall.LazyProc
-	procEncode         *syscall.LazyProc
-	procEncoderDestroy *syscall.LazyProc
+	opusFns     opusAPI
+	opusImage   uintptr // keep the loaded image alive for the process lifetime
 )
 
 func loadOpus() error {
 	opusOnce.Do(func() {
-		opusDLL = syscall.NewLazyDLL("opus.dll")
-		if err := opusDLL.Load(); err != nil {
+		api, base, err := loadEmbeddedOpus()
+		if err != nil {
 			opusLoadErr = err
 			return
 		}
-		procEncoderCreate = opusDLL.NewProc("opus_encoder_create")
-		procEncode = opusDLL.NewProc("opus_encode")
-		procEncoderDestroy = opusDLL.NewProc("opus_encoder_destroy")
+		opusFns = api
+		opusImage = base
 	})
 	return opusLoadErr
 }
@@ -57,12 +54,13 @@ func NewEncoder(sampleRate, channels int, app Application) (*Encoder, error) {
 	}
 
 	var errCode int32
-	ptr, _, _ := procEncoderCreate.Call(
+	ptr, _, _ := syscall.SyscallN(opusFns.encoderCreate,
 		uintptr(sampleRate),
 		uintptr(channels),
 		uintptr(app),
 		uintptr(unsafe.Pointer(&errCode)),
 	)
+	runtime.KeepAlive(&errCode)
 	if ptr == 0 || errCode != OPUS_OK {
 		return nil, fmt.Errorf("opus_encoder_create failed: errCode=%d ptr=%d", errCode, ptr)
 	}
@@ -84,13 +82,15 @@ func (e *Encoder) Encode(pcm []int16) ([]byte, error) {
 	}
 	out := e.out[:maxDataBytes]
 
-	n, _, _ := procEncode.Call(
+	n, _, _ := syscall.SyscallN(opusFns.encode,
 		e.ptr,
 		uintptr(unsafe.Pointer(&pcm[0])),
 		uintptr(frameSize),
 		uintptr(unsafe.Pointer(&out[0])),
 		uintptr(maxDataBytes),
 	)
+	runtime.KeepAlive(pcm)
+	runtime.KeepAlive(out)
 
 	// opus_encode returns number of bytes on success, negative on error
 	bytesWritten := int(int32(n))
@@ -106,7 +106,7 @@ func (e *Encoder) Encode(pcm []int16) ([]byte, error) {
 
 func (e *Encoder) Close() {
 	if e.ptr != 0 {
-		procEncoderDestroy.Call(e.ptr)
+		syscall.SyscallN(opusFns.encoderDestroy, e.ptr)
 		e.ptr = 0
 	}
 }

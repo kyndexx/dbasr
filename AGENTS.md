@@ -10,13 +10,14 @@ This project is a Go 1.24 module (`online_asr_go`) with no external build depend
 ├── cmd/tray/             # Main entry point (hotkey + streaming input)
 ├── device/               # Device registration and token retrieval
 ├── mic/                  # Win32 waveIn microphone capture
-├── opusenc/              # Opus encoding via syscall to opus.dll
-│   └── opus.dll          # Embedded via //go:embed
+├── opusenc/              # Opus encoding via in-memory PE loader
+│   ├── pe.go             # Reflective PE loader for embedded opus.dll
+│   └── opus.dll          # Embedded via //go:embed, never extracted to disk
 ├── sami/                 # SAMI wire-protocol encode/decode
-├── tray/                 # Windows UI (overlay, hotkey, clipboard paste)
+├── store/                # Registry storage for credentials/hotkey + legacy read-only migration
+├── tray/                 # Windows UI (overlay, scrolling, icons, hotkey, clipboard)
 ├── go.mod / go.sum
-├── config.json           # Hotkey configuration
-├── build.bat             # Windows build script
+├── build.bat             # Windows build script (single GUI exe)
 └── doubaoime.exe         # Prebuilt binary (tracked in git)
 ```
 

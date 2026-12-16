@@ -30,7 +30,7 @@ go build -trimpath -ldflags "-H=windowsgui -s -w" -o doubaoime.exe ./cmd/tray/..
 .\doubaoime.exe
 ```
 
-首次运行自动注册设备、创建配置文件，并自动从嵌入数据中提取 `opus.dll`。
+真正的单文件程序：首次运行自动注册设备，凭证与热键配置保存在注册表 `HKCU\Software\DoubaoIME`；`opus.dll` 直接内嵌并从内存加载，运行时不会在目录里生成任何文件。
 
 ### 使用
 
@@ -41,15 +41,17 @@ go build -trimpath -ldflags "-H=windowsgui -s -w" -o doubaoime.exe ./cmd/tray/..
 | 停止后 | 最终结果自动输入到当前窗口（若窗口已切换则复制到剪贴板并提示） |
 | 托盘图标 | 右键菜单可开始/停止录音、复制上次结果、退出 |
 
-程序以无控制台窗口的 GUI 方式运行，日志写入程序同目录的 `doubaoime.log`。
+程序以无控制台窗口的 GUI 方式运行，默认不生成日志文件；排查问题时设置环境变量 `DOUBAOIME_DEBUG=1`，日志会写入 `%TEMP%\doubaoime-debug.log`。
 
 ### 自定义热键
 
-编辑 `config.json`：
+默认热键为 `Alt+H`，配置保存在注册表 `HKCU\Software\DoubaoIME\Hotkey`。例如改为 `Ctrl+Shift+Z`：
 
-```json
-{"hotkey": "Ctrl+Shift+Z"}
+```powershell
+reg add "HKCU\Software\DoubaoIME" /v Hotkey /d "Ctrl+Shift+Z" /f
 ```
+
+旧版本遗留的 `config.json` 会在启动时被只读导入注册表，不会被修改或重新生成。
 
 支持修饰键：`Alt`、`Ctrl`、`Shift`、`Win`  
 支持键：`A`-`Z`、`0`-`9`、`F1`-`F12`、`Space`、`Enter`、`Tab` 等
@@ -71,13 +73,18 @@ online_asr_go/
 ├── mic/
 │   └── capture.go         # Win32 waveIn 麦克风采集
 ├── opusenc/
-│   ├── encoder.go         # Opus 编码（syscall 动态加载）
-│   └── dll.go             # opus.dll 嵌入 + 自动提取
+│   ├── encoder.go         # Opus 编码接口
+│   ├── pe.go              # 内嵌 DLL 的纯内存 PE 加载器
+│   ├── dll.go             # opus.dll //go:embed 嵌入数据
+│   └── opus.dll           # 构建时内嵌，运行时不落盘
 ├── sami/
 │   └── frame.go           # SAMI 协议编解码
+├── store/
+│   └── store.go           # 注册表凭证/热键存储 + 旧文件只读迁移
 ├── tray/
-│   └── tray.go            # Windows UI + 剪贴板输入
-├── config.json            # 热键配置
+│   ├── tray.go            # Windows UI + 悬浮窗滚动 + 剪贴板输入
+│   ├── icons.go           # 内嵌 ICO 解析与托盘图标
+│   └── tray_*.ico         # 空闲/录音多尺寸图标
 ├── go.mod
 └── build.bat
 ```
@@ -94,21 +101,22 @@ online_asr_go/
 | App ID | `401734` |
 | 帧格式 | 自定义 protobuf-like 二进制（SAMI 帧） |
 | 音频 | Opus 16kHz/20ms/Hybrid/~64kbps |
-| 设备注册 | `log.snssdk.com/service/2/device_register/` |
-| Token 获取 | `is.snssdk.com/service/settings/v3/` |
+| 设备注册 | `log-klink.zijieapi.com/service/2/device_register/` |
+| 鉴权 | 固定 ASR App Key `OrnqKvSSrs` |
 
 ### 数据流
 
 ```
-Alt+H → 隐藏窗口 → ASR Client (WebSocket 长连接)
-  → Opus 编码 (syscall opus.dll) ← 麦克风 PCM
+Alt+H → 悬浮窗立即显示 → 麦克风采集 + 建连并行
+  → Opus 编码（内嵌 opus.dll 纯内存加载）← 麦克风 PCM
   → 豆包 ASR 服务器
-  → 流式结果 → 悬浮窗 → 剪贴板+Ctrl+V 输入
+  → 流式结果 → 圆角悬浮窗（长文本自动滚动）
+  → 停止后剪贴板+Ctrl+V 输入，失败/切窗则复制并提示
 ```
 
 ### 依赖
 
-运行时唯一的第三方文件是 `opus.dll`（435KB），已通过 `//go:embed` 打包进 exe，启动时自动释放。对其他机器完全透明。
+发布物只有单个 `doubaoime.exe`。`opus.dll` 已通过 `//go:embed` 打包进 exe，并由纯 Go 的 PE 内存加载器直接映射调用，不释放到磁盘；设备凭证和配置存于注册表，运行时零文件生成。
 
 ---
 

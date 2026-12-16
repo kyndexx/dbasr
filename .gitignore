@@ -2,16 +2,17 @@
 *.exe
 !doubaoime.exe
 
-# Runtime dependencies - opus.dll is embedded via //go:embed in dll.go, needs versioning
+# Runtime dependencies - opus.dll is embedded via //go:embed in opusenc/dll.go
 *.dll
-!opus.dll
+!opusenc/opus.dll
 
 # System files
 *.log
 *.raw
 *.wav
 
-# Credentials
+# Legacy runtime files (migrated read-only into HKCU\Software\DoubaoIME)
+config.json
 reg.json
 
 # IDE

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"online_asr_go/device"
 	"online_asr_go/mic"
 	"online_asr_go/sami"
+	"online_asr_go/store"
 	"online_asr_go/tray"
 )
 
@@ -67,13 +69,15 @@ type Engine struct {
 
 func setupLogging() func() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.Lshortfile)
-	exe, err := os.Executable()
-	if err != nil {
+	// 默认零文件落地：只有显式开启调试时才写 %TEMP%\doubaoime-debug.log。
+	if os.Getenv("DOUBAOIME_DEBUG") != "1" {
+		log.SetOutput(io.Discard)
 		return func() {}
 	}
-	logPath := filepath.Join(filepath.Dir(exe), "doubaoime.log")
+	logPath := filepath.Join(os.TempDir(), "doubaoime-debug.log")
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
+		log.SetOutput(io.Discard)
 		return func() {}
 	}
 	var w io.Writer = f
@@ -82,16 +86,6 @@ func setupLogging() func() {
 	}
 	log.SetOutput(w)
 	return func() { f.Close() }
-}
-
-func defaultCredPath() string {
-	if len(os.Args) > 1 {
-		return os.Args[1]
-	}
-	if exe, err := os.Executable(); err == nil {
-		return filepath.Join(filepath.Dir(exe), "reg.json")
-	}
-	return "reg.json"
 }
 
 func main() {
@@ -104,8 +98,7 @@ func main() {
 		return
 	}
 
-	credPath := defaultCredPath()
-	creds, err := loadOrRegister(credPath)
+	creds, err := loadOrRegister()
 	if err != nil {
 		log.Printf("[AUTH] init failed: %v", err)
 		tray.ShowMessage("豆包语音输入", "初始化设备失败，请检查网络后重试。\n"+err.Error(), true)
@@ -138,23 +131,60 @@ func main() {
 	}
 }
 
-func loadOrRegister(path string) (*device.DeviceCredentials, error) {
-	if data, err := os.ReadFile(path); err == nil {
-		var c device.DeviceCredentials
-		if json.Unmarshal(data, &c) == nil && c.DeviceID != "" {
-			if c.Token != device.ASRAppKey {
-				// 兼容旧 reg.json：里面可能是 settings 接口下发的旧 app_key，
-				// 现在会导致 50700000 service discovery failure，统一迁移到固定 key。
-				c.Token = device.ASRAppKey
-				if updated, err := json.MarshalIndent(&c, "", "  "); err == nil {
-					os.WriteFile(path, updated, 0644)
-				}
-			}
+// explicitCredPath 保留可选命令行参数兼容：若显式传入 reg.json 路径，
+// 仅只读加载并迁移到注册表，不会回写文件。
+func explicitCredPath() string {
+	if len(os.Args) > 1 && os.Args[1] != "" {
+		return os.Args[1]
+	}
+	return ""
+}
+
+func loadCredentialsFile(path string) (*device.DeviceCredentials, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var c device.DeviceCredentials
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, err
+	}
+	if c.DeviceID == "" {
+		return nil, nil
+	}
+	if c.Token != device.ASRAppKey {
+		c.Token = device.ASRAppKey
+	}
+	return &c, nil
+}
+
+func loadOrRegister() (*device.DeviceCredentials, error) {
+	if path := explicitCredPath(); path != "" {
+		creds, err := loadCredentialsFile(path)
+		if err != nil {
+			log.Printf("[AUTH] load %s failed: %v", path, err)
+		} else if creds != nil {
 			log.Printf("[AUTH] Loaded %s", path)
-			return &c, nil
+			if err := store.SaveCredentials(creds); err != nil {
+				log.Printf("[AUTH] save credentials to registry failed: %v", err)
+			}
+			return creds, nil
 		}
 	}
-	log.Printf("[AUTH] %s not found, registering...", path)
+
+	creds, ok, err := store.LoadCredentials()
+	if err != nil {
+		return nil, fmt.Errorf("load credentials: %w", err)
+	}
+	if ok {
+		log.Printf("[AUTH] Loaded from registry")
+		return creds, nil
+	}
+
+	log.Printf("[AUTH] no credentials in registry, registering...")
 	c := device.NewCredentials()
 	if err := c.Register(); err != nil {
 		return nil, err
@@ -162,9 +192,8 @@ func loadOrRegister(path string) (*device.DeviceCredentials, error) {
 	if err := c.GetToken(); err != nil {
 		return nil, err
 	}
-	data, _ := json.MarshalIndent(c, "", "  ")
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		log.Printf("[AUTH] save credentials failed: %v", err)
+	if err := store.SaveCredentials(c); err != nil {
+		return nil, fmt.Errorf("save credentials: %w", err)
 	}
 	log.Printf("[AUTH] Registered! DeviceID=%s", c.DeviceID)
 	return c, nil
