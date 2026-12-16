@@ -479,6 +479,84 @@ func TestSubtitleTranslateKeepsUnchangedCompletedSentence(t *testing.T) {
 	waitTranslateDisplay(t, tr, "你好。 世界")
 }
 
+func TestSubtitleTranslatePreservesTranslationWhileTailEvolves(t *testing.T) {
+	mapping := map[string]string{
+		"Today is a":           "今天是",
+		"Today is a nice day.": "今天天气不错。",
+		"Hello world.":         "你好世界。",
+		"Hello, world.":        "你好，世界。",
+	}
+	client := newRecordingTranslateClient(mappingTranslateHandler(mapping))
+	tr := newSubtitleTranslation(context.Background(), client, nil, subtitleTranslateOptions{
+		debounce:    25 * time.Millisecond,
+		timeout:     time.Second,
+		retryBase:   20 * time.Millisecond,
+		retryMax:    40 * time.Millisecond,
+		maxAttempts: 3,
+	})
+	defer tr.Close()
+
+	// 尾部先翻译成中文，随后 ASR 继续增长：旧译文必须保留为 fallback，不能闪回英文。
+	tr.Update("Today is a")
+	if texts := waitTranslateCall(t, client.calls); !reflect.DeepEqual(texts, []string{"Today is a"}) {
+		t.Fatalf("first tail request = %v", texts)
+	}
+	waitTranslateDisplay(t, tr, "今天是")
+	tr.Update("Today is a nice day.")
+	if got := tr.Display(); got != "今天是" {
+		t.Fatalf("display reverted to English while tail evolved: %q", got)
+	}
+	if texts := waitTranslateCall(t, client.calls); !reflect.DeepEqual(texts, []string{"Today is a nice day."}) {
+		t.Fatalf("grown tail request = %v", texts)
+	}
+	waitTranslateDisplay(t, tr, "今天天气不错。")
+
+	// 已完成句子的标点/大小写修订也应沿用旧译文，直到新译文返回。
+	tr.Update("Hello world.")
+	if texts := waitTranslateCall(t, client.calls); !reflect.DeepEqual(texts, []string{"Hello world."}) {
+		t.Fatalf("hello request = %v", texts)
+	}
+	waitTranslateDisplay(t, tr, "你好世界。")
+	tr.Update("Hello, world.")
+	if got := tr.Display(); got != "你好世界。" {
+		t.Fatalf("translated sentence reverted on punctuation revision: %q", got)
+	}
+	if texts := waitTranslateCall(t, client.calls); !reflect.DeepEqual(texts, []string{"Hello, world."}) {
+		t.Fatalf("revised sentence request = %v", texts)
+	}
+	waitTranslateDisplay(t, tr, "你好，世界。")
+}
+
+func TestSubtitleTranslateCachesStaleResponseForEvolvingTail(t *testing.T) {
+	client := newControlledTranslateClient()
+	tr := newSubtitleTranslation(context.Background(), client, nil, subtitleTranslateOptions{
+		debounce:    20 * time.Millisecond,
+		timeout:     2 * time.Second,
+		retryBase:   100 * time.Millisecond,
+		retryMax:    200 * time.Millisecond,
+		maxAttempts: 2,
+	})
+	defer tr.Close()
+
+	tr.Update("Today is a")
+	req1 := waitControlledRequest(t, client.requests)
+	if !reflect.DeepEqual(req1.texts, []string{"Today is a"}) {
+		t.Fatalf("request1 = %v", req1.texts)
+	}
+	// 请求期间 ASR 把尾句拉长；旧请求返回后应能作为同源 fallback 使用。
+	tr.Update("Today is a nice day.")
+	req1.reply <- fakeTranslateReply{texts: []string{"今天是"}}
+	req2 := waitControlledRequest(t, client.requests)
+	if !reflect.DeepEqual(req2.texts, []string{"Today is a nice day."}) {
+		t.Fatalf("request2 = %v", req2.texts)
+	}
+	if got := tr.Display(); got != "今天是" {
+		t.Fatalf("display = %q, want previous translation fallback", got)
+	}
+	req2.reply <- fakeTranslateReply{texts: []string{"今天天气不错。"}}
+	waitTranslateDisplay(t, tr, "今天天气不错。")
+}
+
 func TestSubtitleTranslateErrorFallsBackAndRetries(t *testing.T) {
 	var calls atomic.Int32
 	client := newRecordingTranslateClient(func(_ context.Context, texts []string) ([]string, error) {

@@ -15,7 +15,7 @@ const (
 
 	SubtitleMinLines     = 1
 	SubtitleMaxLines     = 3
-	SubtitleDefaultLines = 2
+	SubtitleDefaultLines = 3
 
 	SubtitleMinOpacity     = 35
 	SubtitleMaxOpacity     = 90
@@ -39,6 +39,10 @@ const (
 	valueSubtitleHasCustomPos = "SubtitleHasCustomPos"
 
 	valueSubtitleTranslateToChinese = "SubtitleTranslateToChinese"
+
+	valueSubtitleConfigVersion = "SubtitleConfigVersion"
+	// 版本 2：默认字幕行数由 2 行调整为 3 行，用于迁移旧默认值 2。
+	subtitleConfigVersion = "2"
 )
 
 // SubtitleConfig 保存实时字幕悬浮窗的快捷键、外观与位置设置。
@@ -191,6 +195,14 @@ func LoadSubtitleConfig() (SubtitleConfig, error) {
 	if v, ok := read(valueSubtitleTranslateToChinese); ok {
 		cfg.TranslateToChinese = parseSubtitleBool(v, cfg.TranslateToChinese)
 	}
+	// 旧版本保存的默认 2 行迁移为新的默认 3 行；已保存版本号的显式 2 行设置保留。
+	version := ""
+	if v, ok := read(valueSubtitleConfigVersion); ok {
+		version = strings.TrimSpace(v)
+	}
+	if version == "" && cfg.Lines == 2 {
+		cfg.Lines = SubtitleDefaultLines
+	}
 	return cfg, nil
 }
 
@@ -218,6 +230,7 @@ func SaveSubtitleConfig(cfg SubtitleConfig) error {
 		{valueSubtitlePosY, strconv.Itoa(cfg.PosY)},
 		{valueSubtitleHasCustomPos, formatSubtitleBool(cfg.HasCustomPos)},
 		{valueSubtitleTranslateToChinese, formatSubtitleBool(cfg.TranslateToChinese)},
+		{valueSubtitleConfigVersion, subtitleConfigVersion},
 	}
 	for _, v := range values {
 		if err := setString(hKey, v.name, v.value); err != nil {

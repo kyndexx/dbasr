@@ -30,7 +30,7 @@ func TestSubtitleDefaultsWhenMissing(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("LoadSubtitleConfig() = %+v, want %+v", got, want)
 	}
-	if want.Hotkey != "Ctrl+Alt+H" || want.FontSize != 17 || want.Lines != 2 ||
+	if want.Hotkey != "Ctrl+Alt+H" || want.FontSize != 17 || want.Lines != 3 ||
 		want.Opacity != 50 || want.Width != 540 || want.ClickThrough || want.Locked || want.HasCustomPos ||
 		want.TranslateToChinese {
 		t.Fatalf("unexpected defaults: %+v", want)
@@ -285,9 +285,9 @@ func TestSubtitleLegacyRegistryMissingTranslateDefaultsOff(t *testing.T) {
 	if got.TranslateToChinese {
 		t.Fatalf("legacy config without translate value should default off: %+v", got)
 	}
-	if got.Hotkey != "Ctrl+Alt+H" || got.FontSize != 17 || got.Lines != 2 ||
+	if got.Hotkey != "Ctrl+Alt+H" || got.FontSize != 17 || got.Lines != SubtitleDefaultLines ||
 		got.Opacity != 50 || got.Width != 540 || got.PosX != 100 || got.PosY != 200 || !got.HasCustomPos {
-		t.Fatalf("legacy config fields changed: %+v", got)
+		t.Fatalf("legacy config fields changed/migration mismatch: %+v", got)
 	}
 	// Re-saving should add the new value without disturbing existing ones.
 	if err := SaveSubtitleConfig(got); err != nil {
@@ -301,4 +301,22 @@ func TestSubtitleLegacyRegistryMissingTranslateDefaultsOff(t *testing.T) {
 		t.Fatalf("reloaded = %+v, want %+v", reloaded, got)
 	}
 	assertNoFiles(t, dir)
+}
+
+func TestSubtitleExplicitTwoLinesPersistsAfterVersionSave(t *testing.T) {
+	withTestRegistry(t)
+	t.Chdir(t.TempDir())
+
+	cfg := DefaultSubtitleConfig()
+	cfg.Lines = 2
+	if err := SaveSubtitleConfig(cfg); err != nil {
+		t.Fatalf("SaveSubtitleConfig: %v", err)
+	}
+	got, err := LoadSubtitleConfig()
+	if err != nil {
+		t.Fatalf("LoadSubtitleConfig: %v", err)
+	}
+	if got.Lines != 2 {
+		t.Fatalf("explicit 2 lines was overwritten: %+v", got)
+	}
 }

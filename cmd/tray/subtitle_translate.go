@@ -417,6 +417,82 @@ func (t *subtitleTranslation) CancelInFlight() {
 	}
 }
 
+// subtitleNormForMatch 仅保留字母/数字并转小写，用于识别 ASR 修订前后
+// 同一句/尾部的轻微标点、空格或大小写变化。
+func subtitleNormForMatch(s string) []rune {
+	out := make([]rune, 0, len(s))
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			out = append(out, unicode.ToLower(r))
+		}
+	}
+	return out
+}
+
+func subtitleCommonPrefix(a, b []rune) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// lookupTranslationLocked 先精确匹配，再寻找旧缓存中的相近源片段：
+// 已经翻译过的句子/尾部在 ASR 继续修订、增词或改标点时，先沿用上一版译文，
+// 等新译文返回后再替换，避免字幕在中文和英文原文之间来回跳。
+func (t *subtitleTranslation) lookupTranslationLocked(core string) (string, bool) {
+	if tr, ok := t.cache[core]; ok && tr != "" {
+		return tr, true
+	}
+	newNorm := subtitleNormForMatch(core)
+	if len(newNorm) < 2 {
+		return "", false
+	}
+	bestTrans := ""
+	bestScore := -1.0
+	bestCommon := -1
+	for key, tr := range t.cache {
+		if tr == "" {
+			continue
+		}
+		oldNorm := subtitleNormForMatch(key)
+		if len(oldNorm) < 2 {
+			continue
+		}
+		common := subtitleCommonPrefix(oldNorm, newNorm)
+		if common < 2 {
+			continue
+		}
+		minLen := len(oldNorm)
+		if len(newNorm) < minLen {
+			minLen = len(newNorm)
+		}
+		ratio := float64(common) / float64(minLen)
+		isPrefix := common == minLen
+		// 只有明显同源（一方是另一方前缀，或前缀重合度很高）才复用旧译文。
+		if !isPrefix && ratio < 0.72 {
+			continue
+		}
+		score := ratio
+		if isPrefix {
+			score += 1.0
+		}
+		if score > bestScore || (score == bestScore && common > bestCommon) {
+			bestScore = score
+			bestCommon = common
+			bestTrans = tr
+		}
+	}
+	if bestTrans == "" {
+		return "", false
+	}
+	return bestTrans, true
+}
+
 func (t *subtitleTranslation) renderLocked(source string) string {
 	if source == "" || !subtitleNeedsChineseTranslation(source) {
 		return source
@@ -431,7 +507,7 @@ func (t *subtitleTranslation) renderLocked(source string) string {
 		b.WriteString(seg.lead)
 		out := seg.core
 		if seg.core != "" && subtitleNeedsChineseTranslation(seg.core) {
-			if tr, ok := t.cache[seg.core]; ok && tr != "" {
+			if tr, ok := t.lookupTranslationLocked(seg.core); ok {
 				out = tr
 			}
 		}
@@ -655,15 +731,16 @@ func (t *subtitleTranslation) execute(plan subtitleTranslatePlan) {
 		return
 	}
 	for i, key := range plan.keys {
-		// 源文本已修订时，旧片段的译文直接丢弃，绝不覆盖当前字幕。
-		if !current[key] {
-			continue
-		}
 		tr := strings.TrimSpace(results[i])
 		if tr == "" {
-			t.markFailureLocked(key, now)
+			if current[key] {
+				t.markFailureLocked(key, now)
+			}
 			continue
 		}
+		// 即使源文本刚刚修订、该 key 已不在当前文本中，也保留译文作为
+		// 相似新片段的 fallback（lookupTranslationLocked 只用于同源片段），
+		// 避免旧请求返回前已翻译内容回退成英文。
 		t.cache[key] = tr
 		delete(t.failures, key)
 	}
