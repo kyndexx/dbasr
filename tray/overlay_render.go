@@ -5,9 +5,120 @@ import (
 	"log"
 	"math"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 )
+
+// GDI+ 扁平 API（仅用于矢量抗锯齿文字渲染，全部参数均为整数/指针，避免浮点参数寄存器问题）
+var (
+	gdiplusDLL                   = syscall.NewLazyDLL("gdiplus.dll")
+	procGdiplusStartup           = gdiplusDLL.NewProc("GdiplusStartup")
+	procGdipCreateFromHDC        = gdiplusDLL.NewProc("GdipCreateFromHDC")
+	procGdipDeleteGraphics       = gdiplusDLL.NewProc("GdipDeleteGraphics")
+	procGdipGraphicsClear        = gdiplusDLL.NewProc("GdipGraphicsClear")
+	procGdipCreateFontFromDC     = gdiplusDLL.NewProc("GdipCreateFontFromDC")
+	procGdipDeleteFont           = gdiplusDLL.NewProc("GdipDeleteFont")
+	procGdipCreateStringFormat   = gdiplusDLL.NewProc("GdipCreateStringFormat")
+	procGdipDeleteStringFormat   = gdiplusDLL.NewProc("GdipDeleteStringFormat")
+	procGdipCreateSolidFill      = gdiplusDLL.NewProc("GdipCreateSolidFill")
+	procGdipDeleteBrush          = gdiplusDLL.NewProc("GdipDeleteBrush")
+	procGdipSetTextRenderingHint = gdiplusDLL.NewProc("GdipSetTextRenderingHint")
+	procGdipDrawString           = gdiplusDLL.NewProc("GdipDrawString")
+
+	gdipOnce  sync.Once
+	gdipToken uintptr
+	gdipReady bool
+)
+
+type gdiplusStartupInput struct {
+	GdiplusVersion           uint32
+	DebugEventCallback       uintptr
+	SuppressBackgroundThread int32
+	SuppressExternalCodecs   int32
+}
+
+type gdiplusRectF struct {
+	X, Y, W, H float32
+}
+
+func ensureGdiplus() bool {
+	gdipOnce.Do(func() {
+		if err := gdiplusDLL.Load(); err != nil {
+			log.Printf("[OVERLAY] gdiplus unavailable: %v", err)
+			return
+		}
+		input := gdiplusStartupInput{GdiplusVersion: 1}
+		status, _, _ := procGdiplusStartup.Call(
+			uintptr(unsafe.Pointer(&gdipToken)),
+			uintptr(unsafe.Pointer(&input)),
+			0,
+		)
+		if int32(status) != 0 {
+			log.Printf("[OVERLAY] GdiplusStartup failed: %d", int32(status))
+			return
+		}
+		gdipReady = true
+	})
+	return gdipReady
+}
+
+// drawMaskTextGdip 用 GDI+ 矢量轮廓抗锯齿渲染文字到当前 32bpp DIB。
+// 调用前 HDC 中需已选择目标字体；失败返回 false 由 GDI DrawTextW 兜底。
+func drawMaskTextGdip(hdc uintptr, text string, rw, rh int, single bool) bool {
+	if hdc == 0 || rw <= 0 || rh <= 0 || !ensureGdiplus() {
+		return false
+	}
+	u := utf16Units(text)
+	if len(u) == 0 {
+		return true
+	}
+
+	var gfx uintptr
+	if st, _, _ := procGdipCreateFromHDC.Call(hdc, uintptr(unsafe.Pointer(&gfx))); int32(st) != 0 || gfx == 0 {
+		return false
+	}
+	defer procGdipDeleteGraphics.Call(gfx)
+
+	// TextRenderingHintAntiAlias = 4（灰度矢量抗锯齿，避免 ClearType 彩边和 GDI 点阵锯齿）
+	procGdipSetTextRenderingHint.Call(gfx, 4)
+	procGdipGraphicsClear.Call(gfx, 0xFF000000)
+
+	var gpFont uintptr
+	if st, _, _ := procGdipCreateFontFromDC.Call(hdc, uintptr(unsafe.Pointer(&gpFont))); int32(st) != 0 || gpFont == 0 {
+		return false
+	}
+	defer procGdipDeleteFont.Call(gpFont)
+
+	var attrs uintptr
+	if single {
+		attrs = 0x1000 // StringFormatFlagsNoWrap
+	}
+	var format uintptr
+	if st, _, _ := procGdipCreateStringFormat.Call(attrs, 0, uintptr(unsafe.Pointer(&format))); int32(st) != 0 || format == 0 {
+		return false
+	}
+	defer procGdipDeleteStringFormat.Call(format)
+
+	var brush uintptr
+	if st, _, _ := procGdipCreateSolidFill.Call(0xFFFFFFFF, uintptr(unsafe.Pointer(&brush))); int32(st) != 0 || brush == 0 {
+		return false
+	}
+	defer procGdipDeleteBrush.Call(brush)
+
+	layout := gdiplusRectF{X: 0, Y: 0, W: float32(rw), H: float32(rh)}
+	st, _, _ := procGdipDrawString.Call(
+		gfx,
+		uintptr(unsafe.Pointer(&u[0])),
+		uintptr(len(u)),
+		gpFont,
+		uintptr(unsafe.Pointer(&layout)),
+		format,
+		brush,
+	)
+	return int32(st) == 0
+}
 
 // —— Win32 结构（用于分层窗口与像素合成） ——
 
@@ -112,7 +223,7 @@ func (a *App) overlayLayout() overlayLayout {
 		lineH = int32(math.Round(27 * u))
 	}
 	compactH := math.Max(60*u, float64(lineH)+float64(2*padV))
-	maxTextH := float64(lineH) * 4
+	maxTextH := float64(lineH) * 2
 	maxCardH := maxTextH + float64(2*padV)
 	winW := cardW + 2*shadowPad
 	winH := int32(math.Ceil(maxCardH)) + 2*shadowPad
@@ -205,11 +316,11 @@ func (a *App) recreateFonts() {
 	a.deleteFonts()
 	a.clearOverlayCaches()
 	face := utf16Ptr("Microsoft YaHei UI")
-	a.hwndFont = createUIFont(-a.scale(20), 500, 134, face)
-	a.hwndHintFont = createUIFont(-a.scale(15), 500, 134, face)
-	a.hwndStatusFont = createUIFont(-a.scale(12), 600, 134, face)
+	a.hwndFont = createUIFont(-a.scale(17), 500, 134, face)
+	a.hwndHintFont = createUIFont(-a.scale(13), 500, 134, face)
+	a.hwndStatusFont = createUIFont(-a.scale(11), 600, 134, face)
 	mono := utf16Ptr("Segoe UI")
-	a.hwndTimeFont = createUIFont(-a.scale(12), 600, 1, mono)
+	a.hwndTimeFont = createUIFont(-a.scale(11), 600, 1, mono)
 	a.layoutCacheValid = false
 }
 
@@ -235,13 +346,13 @@ type overlayFontSpec struct {
 func (a *App) fontSpecFor(font uintptr) (overlayFontSpec, bool) {
 	switch font {
 	case a.hwndFont:
-		return overlayFontSpec{height: -a.scale(20), weight: 500, charset: 134, face: "Microsoft YaHei UI"}, true
+		return overlayFontSpec{height: -a.scale(17), weight: 500, charset: 134, face: "Microsoft YaHei UI"}, true
 	case a.hwndHintFont:
-		return overlayFontSpec{height: -a.scale(15), weight: 500, charset: 134, face: "Microsoft YaHei UI"}, true
+		return overlayFontSpec{height: -a.scale(13), weight: 500, charset: 134, face: "Microsoft YaHei UI"}, true
 	case a.hwndStatusFont:
-		return overlayFontSpec{height: -a.scale(12), weight: 600, charset: 134, face: "Microsoft YaHei UI"}, true
+		return overlayFontSpec{height: -a.scale(11), weight: 600, charset: 134, face: "Microsoft YaHei UI"}, true
 	case a.hwndTimeFont:
-		return overlayFontSpec{height: -a.scale(12), weight: 600, charset: 1, face: "Segoe UI"}, true
+		return overlayFontSpec{height: -a.scale(11), weight: 600, charset: 1, face: "Segoe UI"}, true
 	}
 	return overlayFontSpec{}, false
 }
@@ -329,12 +440,15 @@ func (a *App) renderTextMask(font uintptr, text string, width int32, flags uintp
 		raw[i] = 0
 	}
 	oldFont, _, _ := procSelectObject.Call(hdc, renderFont)
-	procSetBkMode.Call(hdc, TRANSPARENT)
-	procSetTextColor.Call(hdc, 0x00FFFFFF)
-	u := utf16Units(text)
-	if len(u) > 0 {
-		tr := RECT{Left: 0, Top: 0, Right: int32(rw), Bottom: int32(rh)}
-		procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)), uintptr(unsafe.Pointer(&tr)), flags)
+	// 优先用 GDI+ 矢量抗锯齿绘制，失败再回退 GDI DrawTextW
+	if !drawMaskTextGdip(hdc, text, rw, rh, single) {
+		procSetBkMode.Call(hdc, TRANSPARENT)
+		procSetTextColor.Call(hdc, 0x00FFFFFF)
+		u := utf16Units(text)
+		if len(u) > 0 {
+			tr := RECT{Left: 0, Top: 0, Right: int32(rw), Bottom: int32(rh)}
+			procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)), uintptr(unsafe.Pointer(&tr)), flags)
+		}
 	}
 	if oldFont != 0 {
 		procSelectObject.Call(hdc, oldFont)
