@@ -33,6 +33,7 @@ const (
 	settingsHitClickThrough
 	settingsHitLocked
 	settingsHitResetPos
+	settingsHitTranslateToChinese
 	settingsHitDictMicRow
 	settingsHitSubAudioRow
 	settingsHitBack
@@ -246,41 +247,44 @@ type settingsStepperLayout struct {
 }
 
 type settingsLayout struct {
-	w, h          int32
-	title         settingsRECT
-	closeBtn      settingsRECT
-	dictHotkeyLbl settingsRECT
-	dictHotkeyBtn settingsRECT
-	subHotkeyLbl  settingsRECT
-	subHotkeyBtn  settingsRECT
-	hint          settingsRECT
-	divider1Y     int32
-	subTitle      settingsRECT
-	fontStep      settingsStepperLayout
-	linesStep     settingsStepperLayout
-	opacityStep   settingsStepperLayout
-	widthStep     settingsStepperLayout
-	clickLbl      settingsRECT
-	clickToggle   settingsRECT
-	lockLbl       settingsRECT
-	lockToggle    settingsRECT
-	posLbl        settingsRECT
-	posResetBtn   settingsRECT
-	divider2Y     int32
-	langLbl       settingsRECT
-	langNote      settingsRECT
-	divider3Y     int32
-	audioTitle    settingsRECT
-	dictMicRow    settingsRECT
-	subAudioRow   settingsRECT
-	divider4Y     int32
-	autoLbl       settingsRECT
-	autoDesc      settingsRECT
-	autoToggle    settingsRECT
-	divider5Y     int32
-	status        settingsRECT
-	doneBtn       settingsRECT
-	escHint       settingsRECT
+	w, h            int32
+	title           settingsRECT
+	closeBtn        settingsRECT
+	dictHotkeyLbl   settingsRECT
+	dictHotkeyBtn   settingsRECT
+	subHotkeyLbl    settingsRECT
+	subHotkeyBtn    settingsRECT
+	hint            settingsRECT
+	divider1Y       int32
+	subTitle        settingsRECT
+	fontStep        settingsStepperLayout
+	linesStep       settingsStepperLayout
+	opacityStep     settingsStepperLayout
+	widthStep       settingsStepperLayout
+	clickLbl        settingsRECT
+	clickToggle     settingsRECT
+	lockLbl         settingsRECT
+	lockToggle      settingsRECT
+	posLbl          settingsRECT
+	posResetBtn     settingsRECT
+	translateLbl    settingsRECT
+	translateDesc   settingsRECT
+	translateToggle settingsRECT
+	divider2Y       int32
+	langLbl         settingsRECT
+	langNote        settingsRECT
+	divider3Y       int32
+	audioTitle      settingsRECT
+	dictMicRow      settingsRECT
+	subAudioRow     settingsRECT
+	divider4Y       int32
+	autoLbl         settingsRECT
+	autoDesc        settingsRECT
+	autoToggle      settingsRECT
+	divider5Y       int32
+	status          settingsRECT
+	doneBtn         settingsRECT
+	escHint         settingsRECT
 }
 
 type settingsState struct {
@@ -383,7 +387,7 @@ func (s *settingsState) stepperLayout(x, y, colW int32) settingsStepperLayout {
 
 func (s *settingsState) layout() settingsLayout {
 	w := s.scale(520)
-	h := s.scale(664)
+	h := s.scale(710)
 	pad := s.scale(24)
 	contentW := w - 2*pad
 	colGap := s.scale(12)
@@ -416,32 +420,40 @@ func (s *settingsState) layout() settingsLayout {
 	posTop := s.scale(268)
 	posH := s.scale(28)
 	resetW := s.scale(132)
-	divider2Y := s.scale(306)
 
-	langLblTop := s.scale(316)
+	translateTop := s.scale(304)
+	translateLblH := s.scale(20)
+	translateDescH := s.scale(18)
+	translateRowH := translateLblH + translateDescH
+	translateToggleW := s.scale(44)
+	translateToggleH := s.scale(24)
+	translateToggleTop := translateTop + (translateRowH-translateToggleH)/2
+	divider2Y := s.scale(352)
+
+	langLblTop := s.scale(362)
 	langLblH := s.scale(18)
-	langNoteTop := s.scale(336)
+	langNoteTop := s.scale(382)
 	langNoteH := s.scale(38)
-	divider3Y := s.scale(384)
+	divider3Y := s.scale(430)
 
-	audioTitleTop := s.scale(394)
+	audioTitleTop := s.scale(440)
 	audioTitleH := s.scale(18)
 	audioRowH := s.scale(40)
-	dictMicRowTop := s.scale(418)
+	dictMicRowTop := s.scale(464)
 	subAudioRowTop := dictMicRowTop + audioRowH + s.scale(6)
-	divider4Y := s.scale(514)
+	divider4Y := s.scale(560)
 
-	autoTop := s.scale(524)
+	autoTop := s.scale(570)
 	autoToggleW := s.scale(52)
 	autoToggleH := s.scale(28)
-	autoToggleTop := s.scale(526)
-	divider5Y := s.scale(570)
+	autoToggleTop := s.scale(572)
+	divider5Y := s.scale(616)
 
-	statusTop := s.scale(576)
+	statusTop := s.scale(622)
 	statusH := s.scale(24)
 	doneW := s.scale(96)
 	doneH := s.scale(38)
-	doneTop := s.scale(606)
+	doneTop := s.scale(652)
 
 	return settingsLayout{
 		w:             w,
@@ -465,21 +477,29 @@ func (s *settingsState) layout() settingsLayout {
 		lockToggle:    settingsRECT{Left: rightX + colW - toggleW, Top: toggleY, Right: rightX + colW, Bottom: toggleY + toggleH},
 		posLbl:        settingsRECT{Left: leftX, Top: posTop, Right: w - pad - resetW - s.scale(10), Bottom: posTop + posH},
 		posResetBtn:   settingsRECT{Left: w - pad - resetW, Top: posTop, Right: w - pad, Bottom: posTop + posH},
-		divider2Y:     divider2Y,
-		langLbl:       settingsRECT{Left: pad, Top: langLblTop, Right: w - pad, Bottom: langLblTop + langLblH},
-		langNote:      settingsRECT{Left: pad, Top: langNoteTop, Right: w - pad, Bottom: langNoteTop + langNoteH},
-		divider3Y:     divider3Y,
-		audioTitle:    settingsRECT{Left: pad, Top: audioTitleTop, Right: w - pad, Bottom: audioTitleTop + audioTitleH},
-		dictMicRow:    settingsRECT{Left: pad, Top: dictMicRowTop, Right: w - pad, Bottom: dictMicRowTop + audioRowH},
-		subAudioRow:   settingsRECT{Left: pad, Top: subAudioRowTop, Right: w - pad, Bottom: subAudioRowTop + audioRowH},
-		divider4Y:     divider4Y,
-		autoLbl:       settingsRECT{Left: pad, Top: autoTop, Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(20)},
-		autoDesc:      settingsRECT{Left: pad, Top: autoTop + s.scale(20), Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(38)},
-		autoToggle:    settingsRECT{Left: w - pad - autoToggleW, Top: autoToggleTop, Right: w - pad, Bottom: autoToggleTop + autoToggleH},
-		divider5Y:     divider5Y,
-		status:        settingsRECT{Left: pad, Top: statusTop, Right: w - pad, Bottom: statusTop + statusH},
-		doneBtn:       settingsRECT{Left: w - pad - doneW, Top: doneTop, Right: w - pad, Bottom: doneTop + doneH},
-		escHint:       settingsRECT{Left: pad, Top: doneTop, Right: w - pad - doneW - s.scale(8), Bottom: doneTop + doneH},
+		translateLbl:  settingsRECT{Left: pad, Top: translateTop, Right: w - pad - translateToggleW - s.scale(12), Bottom: translateTop + translateLblH},
+		translateDesc: settingsRECT{Left: pad, Top: translateTop + translateLblH, Right: w - pad - translateToggleW - s.scale(12), Bottom: translateTop + translateRowH},
+		translateToggle: settingsRECT{
+			Left:   w - pad - translateToggleW,
+			Top:    translateToggleTop,
+			Right:  w - pad,
+			Bottom: translateToggleTop + translateToggleH,
+		},
+		divider2Y:   divider2Y,
+		langLbl:     settingsRECT{Left: pad, Top: langLblTop, Right: w - pad, Bottom: langLblTop + langLblH},
+		langNote:    settingsRECT{Left: pad, Top: langNoteTop, Right: w - pad, Bottom: langNoteTop + langNoteH},
+		divider3Y:   divider3Y,
+		audioTitle:  settingsRECT{Left: pad, Top: audioTitleTop, Right: w - pad, Bottom: audioTitleTop + audioTitleH},
+		dictMicRow:  settingsRECT{Left: pad, Top: dictMicRowTop, Right: w - pad, Bottom: dictMicRowTop + audioRowH},
+		subAudioRow: settingsRECT{Left: pad, Top: subAudioRowTop, Right: w - pad, Bottom: subAudioRowTop + audioRowH},
+		divider4Y:   divider4Y,
+		autoLbl:     settingsRECT{Left: pad, Top: autoTop, Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(20)},
+		autoDesc:    settingsRECT{Left: pad, Top: autoTop + s.scale(20), Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(38)},
+		autoToggle:  settingsRECT{Left: w - pad - autoToggleW, Top: autoToggleTop, Right: w - pad, Bottom: autoToggleTop + autoToggleH},
+		divider5Y:   divider5Y,
+		status:      settingsRECT{Left: pad, Top: statusTop, Right: w - pad, Bottom: statusTop + statusH},
+		doneBtn:     settingsRECT{Left: w - pad - doneW, Top: doneTop, Right: w - pad, Bottom: doneTop + doneH},
+		escHint:     settingsRECT{Left: pad, Top: doneTop, Right: w - pad - doneW - s.scale(8), Bottom: doneTop + doneH},
 	}
 }
 
@@ -1065,13 +1085,21 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 	settingsDrawText(hdc, s.fontBody, textColor, "恢复默认位置", lay.posResetBtn,
 		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
 
+	settingsDrawText(hdc, s.fontBody, textColor, "自动翻译为中文", lay.translateLbl,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	settingsDrawText(hdc, s.fontSmall, mutedColor,
+		"英文识别结果经豆包官方翻译接口转为中文（约 0.5~1.5 秒延迟）",
+		lay.translateDesc, settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	s.drawToggle(hdc, lay.translateToggle, s.subCfg.TranslateToChinese, settingsHitTranslateToChinese)
+
 	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider2Y, Right: w - s.scale(24), Bottom: lay.divider2Y + divH}, s.brDivider)
 
 	// Language mode (read-only)
 	settingsDrawText(hdc, s.fontBodyBold, textColor, "语言模式", lay.langLbl,
 		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
 	settingsDrawText(hdc, s.fontSmall, settingsRGB(176, 184, 205),
-		"自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等",
+		"自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等\n"+
+			"自动翻译为中文默认关闭，开启后调用官方翻译接口（非流式 0.5~1.5 秒延迟）",
 		lay.langNote, settingsDTLeft|settingsDTWordBreak|settingsDTNoPrefix)
 
 	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider3Y, Right: w - s.scale(24), Bottom: lay.divider3Y + divH}, s.brDivider)
@@ -1167,6 +1195,8 @@ func (s *settingsState) hitTest(x, y int32) int {
 		return settingsHitLocked
 	case settingsContains(lay.posResetBtn, x, y):
 		return settingsHitResetPos
+	case settingsContains(lay.translateToggle, x, y):
+		return settingsHitTranslateToChinese
 	case settingsContains(lay.dictMicRow, x, y):
 		return settingsHitDictMicRow
 	case settingsContains(lay.subAudioRow, x, y):
@@ -1268,6 +1298,13 @@ func (s *settingsState) handleButton(id int) {
 			c.PosY = 0
 			c.HasCustomPos = false
 		}, "已恢复默认位置")
+	case settingsHitTranslateToChinese:
+		on := !s.subCfg.TranslateToChinese
+		msg := "已关闭自动翻译为中文"
+		if on {
+			msg = "已开启自动翻译为中文"
+		}
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.TranslateToChinese = on }, msg)
 	case settingsHitToggle:
 		s.toggleAutostart()
 	case settingsHitDictMicRow:
@@ -2066,15 +2103,20 @@ func (a *App) showStatusDialog() {
 		}
 	}
 	subInputName := subtitleAudioInputName()
+	translateState := "关闭"
+	if subCfg.TranslateToChinese {
+		translateState = "开启"
+	}
 	text := fmt.Sprintf(
 		"当前快捷键：%s\n字幕快捷键：%s\n麦克风输入：%s\n字幕输入：%s\n开机启动：%s\nDeviceID：%s\nToken：%s\n\n"+
 			"实时字幕：字号 %d px / %d 行 / 不透明度 %d%% / 宽度 %d px\n"+
-			"语言模式：自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等\n\n"+
+			"语言模式：自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等\n"+
+			"自动翻译：%s\n\n"+
 			"调试日志：默认不写文件\n"+
 			"设置环境变量 DOUBAOIME_DEBUG=1 后写入：\n"+
 			"%%TEMP%%\\doubaoime-debug.log",
 		hotkey, subHotkey, inputDevice, subInputName, autostart, deviceID, tokenState,
-		subCfg.FontSize, subCfg.Lines, subCfg.Opacity, subCfg.Width,
+		subCfg.FontSize, subCfg.Lines, subCfg.Opacity, subCfg.Width, translateState,
 	)
 	title := settingsUTF16Ptr("豆包语音输入 - 状态")
 	body := settingsUTF16Ptr(text)

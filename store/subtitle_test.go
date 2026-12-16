@@ -31,7 +31,8 @@ func TestSubtitleDefaultsWhenMissing(t *testing.T) {
 		t.Fatalf("LoadSubtitleConfig() = %+v, want %+v", got, want)
 	}
 	if want.Hotkey != "Ctrl+Alt+H" || want.FontSize != 17 || want.Lines != 2 ||
-		want.Opacity != 50 || want.Width != 540 || want.ClickThrough || want.Locked || want.HasCustomPos {
+		want.Opacity != 50 || want.Width != 540 || want.ClickThrough || want.Locked || want.HasCustomPos ||
+		want.TranslateToChinese {
 		t.Fatalf("unexpected defaults: %+v", want)
 	}
 	if registryKeyExists(t, registrySubKey) {
@@ -56,6 +57,8 @@ func TestSubtitleRoundTrip(t *testing.T) {
 		PosX:         -320,
 		PosY:         180,
 		HasCustomPos: true,
+
+		TranslateToChinese: true,
 	}
 	if err := SaveSubtitleConfig(want); err != nil {
 		t.Fatalf("SaveSubtitleConfig: %v", err)
@@ -80,6 +83,8 @@ func TestSubtitleRoundTrip(t *testing.T) {
 		Width:        SubtitleMaxWidth,
 		ClickThrough: true,
 		Locked:       true,
+
+		TranslateToChinese: false,
 	}
 	if err := SaveSubtitleConfig(second); err != nil {
 		t.Fatalf("SaveSubtitleConfig overwrite: %v", err)
@@ -134,16 +139,17 @@ func TestSubtitleInvalidValuesFallbackDefaults(t *testing.T) {
 		t.Fatalf("createKey: %v", err)
 	}
 	raw := map[string]string{
-		valueSubtitleHotkey:       "   ",
-		valueSubtitleFontSize:     "abc",
-		valueSubtitleLines:        "9",
-		valueSubtitleOpacity:      "0",
-		valueSubtitleWidth:        "-5",
-		valueSubtitleClickThrough: "maybe",
-		valueSubtitleLocked:       "2",
-		valueSubtitlePosX:         "not-a-number",
-		valueSubtitlePosY:         "12.5",
-		valueSubtitleHasCustomPos: "perhaps",
+		valueSubtitleHotkey:             "   ",
+		valueSubtitleFontSize:           "abc",
+		valueSubtitleLines:              "9",
+		valueSubtitleOpacity:            "0",
+		valueSubtitleWidth:              "-5",
+		valueSubtitleClickThrough:       "maybe",
+		valueSubtitleLocked:             "2",
+		valueSubtitlePosX:               "not-a-number",
+		valueSubtitlePosY:               "12.5",
+		valueSubtitleHasCustomPos:       "perhaps",
+		valueSubtitleTranslateToChinese: "maybe",
 	}
 	for name, value := range raw {
 		if err := setString(hKey, name, value); err != nil {
@@ -194,7 +200,105 @@ func TestSubtitlePartialValuesKeepDefaults(t *testing.T) {
 		t.Fatalf("valid partial values not loaded: %+v", got)
 	}
 	if got.Lines != SubtitleDefaultLines || got.Width != SubtitleDefaultWidth ||
-		got.ClickThrough || got.HasCustomPos || got.PosX != 0 || got.PosY != 0 {
+		got.ClickThrough || got.HasCustomPos || got.PosX != 0 || got.PosY != 0 ||
+		got.TranslateToChinese {
 		t.Fatalf("missing values did not fall back to defaults: %+v", got)
 	}
+}
+
+func TestSubtitleTranslateToChineseBoolParsing(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"1", true},
+		{"true", true},
+		{"TRUE", true},
+		{"yes", true},
+		{"on", true},
+		{"0", false},
+		{"false", false},
+		{"no", false},
+		{"off", false},
+		{"maybe", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.raw, func(t *testing.T) {
+			withTestRegistry(t)
+			t.Chdir(t.TempDir())
+			hKey, err := createKey()
+			if err != nil {
+				t.Fatalf("createKey: %v", err)
+			}
+			if err := setString(hKey, valueSubtitleTranslateToChinese, tc.raw); err != nil {
+				procRegCloseKey.Call(hKey)
+				t.Fatalf("setString: %v", err)
+			}
+			procRegCloseKey.Call(hKey)
+
+			got, err := LoadSubtitleConfig()
+			if err != nil {
+				t.Fatalf("LoadSubtitleConfig: %v", err)
+			}
+			if got.TranslateToChinese != tc.want {
+				t.Fatalf("TranslateToChinese for %q = %v, want %v", tc.raw, got.TranslateToChinese, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubtitleLegacyRegistryMissingTranslateDefaultsOff(t *testing.T) {
+	withTestRegistry(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	// Simulate a legacy registry layout written before the translation toggle existed.
+	hKey, err := createKey()
+	if err != nil {
+		t.Fatalf("createKey: %v", err)
+	}
+	legacy := map[string]string{
+		valueSubtitleHotkey:       "Ctrl+Alt+H",
+		valueSubtitleFontSize:     "17",
+		valueSubtitleLines:        "2",
+		valueSubtitleOpacity:      "50",
+		valueSubtitleWidth:        "540",
+		valueSubtitleClickThrough: "0",
+		valueSubtitleLocked:       "0",
+		valueSubtitlePosX:         "100",
+		valueSubtitlePosY:         "200",
+		valueSubtitleHasCustomPos: "1",
+	}
+	for name, value := range legacy {
+		if err := setString(hKey, name, value); err != nil {
+			procRegCloseKey.Call(hKey)
+			t.Fatalf("setString(%s): %v", name, err)
+		}
+	}
+	procRegCloseKey.Call(hKey)
+
+	got, err := LoadSubtitleConfig()
+	if err != nil {
+		t.Fatalf("LoadSubtitleConfig: %v", err)
+	}
+	if got.TranslateToChinese {
+		t.Fatalf("legacy config without translate value should default off: %+v", got)
+	}
+	if got.Hotkey != "Ctrl+Alt+H" || got.FontSize != 17 || got.Lines != 2 ||
+		got.Opacity != 50 || got.Width != 540 || got.PosX != 100 || got.PosY != 200 || !got.HasCustomPos {
+		t.Fatalf("legacy config fields changed: %+v", got)
+	}
+	// Re-saving should add the new value without disturbing existing ones.
+	if err := SaveSubtitleConfig(got); err != nil {
+		t.Fatalf("SaveSubtitleConfig: %v", err)
+	}
+	reloaded, err := LoadSubtitleConfig()
+	if err != nil {
+		t.Fatalf("LoadSubtitleConfig after resave: %v", err)
+	}
+	if !reflect.DeepEqual(reloaded, got) {
+		t.Fatalf("reloaded = %+v, want %+v", reloaded, got)
+	}
+	assertNoFiles(t, dir)
 }

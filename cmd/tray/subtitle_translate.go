@@ -1,0 +1,681 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"online_asr_go/translate"
+)
+
+const (
+	subtitleTranslateDebounce    = 900 * time.Millisecond
+	subtitleTranslateTimeout     = 6 * time.Second
+	subtitleTranslateRetryBase   = time.Second
+	subtitleTranslateRetryMax    = 4 * time.Second
+	subtitleTranslateMaxAttempts = 4
+	subtitleTranslateCacheLimit  = 2048
+
+	// 中文字符占非空白字符比例低于该阈值且包含非中文文字时才翻译。
+	subtitleChineseRatioThreshold = 0.15
+)
+
+// subtitleTranslatorClient 是实时字幕翻译所需的翻译客户端最小接口，
+// 生产环境由 translate.Client 实现，测试可注入 fake。
+type subtitleTranslatorClient interface {
+	TranslateToChinese(ctx context.Context, texts []string) ([]string, error)
+}
+
+// subtitleNewTranslateClient 仅在用户开启字幕自动翻译时才会被调用，
+// 关闭时不会创建 translate.Client，也不会发起任何网络请求。
+var subtitleNewTranslateClient = func() subtitleTranslatorClient {
+	return translate.NewClient()
+}
+
+type subtitleTranslateOptions struct {
+	debounce    time.Duration
+	timeout     time.Duration
+	retryBase   time.Duration
+	retryMax    time.Duration
+	maxAttempts int
+}
+
+func defaultSubtitleTranslateOptions() subtitleTranslateOptions {
+	return subtitleTranslateOptions{
+		debounce:    subtitleTranslateDebounce,
+		timeout:     subtitleTranslateTimeout,
+		retryBase:   subtitleTranslateRetryBase,
+		retryMax:    subtitleTranslateRetryMax,
+		maxAttempts: subtitleTranslateMaxAttempts,
+	}
+}
+
+func normalizeSubtitleTranslateOptions(o subtitleTranslateOptions) subtitleTranslateOptions {
+	d := defaultSubtitleTranslateOptions()
+	if o.debounce <= 0 {
+		o.debounce = d.debounce
+	}
+	if o.timeout <= 0 {
+		o.timeout = d.timeout
+	}
+	if o.retryBase <= 0 {
+		o.retryBase = d.retryBase
+	}
+	if o.retryMax <= 0 {
+		o.retryMax = d.retryMax
+	}
+	if o.retryBase > o.retryMax {
+		o.retryBase = o.retryMax
+	}
+	if o.maxAttempts <= 0 {
+		o.maxAttempts = d.maxAttempts
+	}
+	return o
+}
+
+// subtitleTextSegment 是源字幕按句末标点/换行切分后的片段。
+// lead/core/tail 保留原始空白，拼接后与源文本逐字节一致。
+type subtitleTextSegment struct {
+	lead     string
+	core     string
+	tail     string
+	complete bool
+}
+
+func isSubtitleCJK(r rune) bool {
+	return unicode.Is(unicode.Han, r)
+}
+
+func isSubtitleSentencePunct(r rune) bool {
+	switch r {
+	case '.', '!', '?', '。', '！', '？', '…':
+		return true
+	}
+	return false
+}
+
+func isSubtitleClosingQuote(r rune) bool {
+	switch r {
+	case '"', '\'', '”', '’', ')', ']', '}', '》', '」', '』', '）', '】':
+		return true
+	}
+	return false
+}
+
+func isSubtitleSpace(r rune) bool {
+	return unicode.IsSpace(r)
+}
+
+// subtitleNeedsChineseTranslation 判断文本是否以非中文（英文等）为主：
+// 必须存在非中文文字，且中文字符占非空白字符比例低于阈值。
+// 纯中文、中英混输、纯数字/标点都不翻译，避免反复翻译或破坏原文。
+func subtitleNeedsChineseTranslation(text string) bool {
+	nonSpace, cjk := 0, 0
+	hasForeignLetter := false
+	for _, r := range text {
+		if isSubtitleSpace(r) {
+			continue
+		}
+		nonSpace++
+		if isSubtitleCJK(r) {
+			cjk++
+			continue
+		}
+		if unicode.IsLetter(r) {
+			hasForeignLetter = true
+		}
+	}
+	if nonSpace == 0 || !hasForeignLetter {
+		return false
+	}
+	return float64(cjk)/float64(nonSpace) < subtitleChineseRatioThreshold
+}
+
+func splitSegmentWhitespace(raw string, complete bool) subtitleTextSegment {
+	seg := subtitleTextSegment{complete: complete}
+	if raw == "" {
+		return seg
+	}
+	start := 0
+	for start < len(raw) {
+		r, size := utf8.DecodeRuneInString(raw[start:])
+		if size <= 0 {
+			size = 1
+		}
+		if !isSubtitleSpace(r) {
+			break
+		}
+		start += size
+	}
+	if start == len(raw) {
+		seg.lead = raw
+		return seg
+	}
+	end := len(raw)
+	for end > start {
+		r, size := utf8.DecodeLastRuneInString(raw[:end])
+		if size <= 0 {
+			size = 1
+		}
+		if !isSubtitleSpace(r) {
+			break
+		}
+		end -= size
+	}
+	seg.lead = raw[:start]
+	seg.core = raw[start:end]
+	seg.tail = raw[end:]
+	return seg
+}
+
+// splitSubtitleSegments 把累计源文本切成已完成句子和当前未完成尾部。
+// 句末标点(.?!。？！… 及闭合引号/括号)和换行都会结束一个句子；
+// 小数/域名中的点后紧跟字母数字时不切分，避免把 "3.14" 切成两句。
+func splitSubtitleSegments(source string) []subtitleTextSegment {
+	if source == "" {
+		return nil
+	}
+	var out []subtitleTextSegment
+	start := 0
+	i := 0
+	for i < len(source) {
+		r, size := utf8.DecodeRuneInString(source[i:])
+		if size <= 0 {
+			size = 1
+		}
+		next := i + size
+
+		if r == '.' && !isSubtitleDecimalOrDomainDot(source, i, next) {
+			// 小数点/缩写/域名判断：仅当下一个 rune 不是空白/结束/闭合符号/句末标点时不算句末。
+			if next < len(source) {
+				nr, nsize := utf8.DecodeRuneInString(source[next:])
+				if nsize <= 0 {
+					nsize = 1
+				}
+				if !isSubtitleSpace(nr) && !isSubtitleClosingQuote(nr) && !isSubtitleSentencePunct(nr) {
+					i = next
+					continue
+				}
+			}
+			// 落入下方统一的句末标点处理。
+		} else if r != '.' && isSubtitleSentencePunct(r) {
+			// 其他句末标点（!?。？！…）无条件结束句子。
+		} else if r == '\n' || r == '\r' {
+			j := next
+			for j < len(source) {
+				nr, nsize := utf8.DecodeRuneInString(source[j:])
+				if nsize <= 0 {
+					nsize = 1
+				}
+				if !isSubtitleSpace(nr) {
+					break
+				}
+				j += nsize
+			}
+			raw := source[start:j]
+			out = append(out, splitSegmentWhitespace(raw, true))
+			start = j
+			i = j
+			continue
+		} else {
+			i = next
+			continue
+		}
+
+		j := next
+		for j < len(source) {
+			nr, nsize := utf8.DecodeRuneInString(source[j:])
+			if nsize <= 0 {
+				nsize = 1
+			}
+			if isSubtitleSentencePunct(nr) || isSubtitleClosingQuote(nr) {
+				j += nsize
+				continue
+			}
+			break
+		}
+		for j < len(source) {
+			nr, nsize := utf8.DecodeRuneInString(source[j:])
+			if nsize <= 0 {
+				nsize = 1
+			}
+			if !isSubtitleSpace(nr) {
+				break
+			}
+			j += nsize
+		}
+		raw := source[start:j]
+		out = append(out, splitSegmentWhitespace(raw, true))
+		start = j
+		i = j
+	}
+	if start < len(source) {
+		out = append(out, splitSegmentWhitespace(source[start:], false))
+	}
+	return out
+}
+
+// isSubtitleDecimalOrDomainDot 判断点号是否夹在两个数字/字母之间（如 3.14、v1.2）。
+func isSubtitleDecimalOrDomainDot(source string, dotIdx, afterDot int) bool {
+	if dotIdx == 0 || afterDot >= len(source) {
+		return false
+	}
+	prev, psize := utf8.DecodeLastRuneInString(source[:dotIdx])
+	if psize <= 0 {
+		return false
+	}
+	next, nsize := utf8.DecodeRuneInString(source[afterDot:])
+	if nsize <= 0 {
+		return false
+	}
+	return (unicode.IsDigit(prev) || unicode.IsLetter(prev)) && (unicode.IsDigit(next) || unicode.IsLetter(next))
+}
+
+type subtitleTranslateFailure struct {
+	attempts int
+	next     time.Time
+}
+
+type subtitleTranslatePlan struct {
+	keys []string
+}
+
+// subtitleTranslation 在独立 goroutine 中异步调度字幕翻译：
+//   - 不阻塞 ASR 主循环，同一时间最多 1 个 in-flight 请求；
+//   - 已完成句子立即翻译并批量发送，未完成尾部等待防抖稳定；
+//   - 按源片段精确缓存译文，ASR 修订/尾部增长只翻译新增或变化部分；
+//   - 只接受仍存在于当前源文本中的片段译文，旧响应不会覆盖新字幕；
+//   - 失败/空译文保留原文 fallback，按退避安静重试，最多 maxAttempts 次。
+type subtitleTranslation struct {
+	client   subtitleTranslatorClient
+	onUpdate func()
+
+	debounce    time.Duration
+	timeout     time.Duration
+	retryBase   time.Duration
+	retryMax    time.Duration
+	maxAttempts int
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu                sync.Mutex
+	source            string
+	version           uint64
+	updatedAt         time.Time
+	cache             map[string]string
+	failures          map[string]subtitleTranslateFailure
+	lastDisplay       string
+	reqCancel         context.CancelFunc
+	reqInternalCancel bool
+	wake              chan struct{}
+	done              chan struct{}
+	closeOnce         sync.Once
+}
+
+func newSubtitleTranslation(parent context.Context, client subtitleTranslatorClient, onUpdate func(), opts subtitleTranslateOptions) *subtitleTranslation {
+	if parent == nil {
+		parent = context.Background()
+	}
+	opts = normalizeSubtitleTranslateOptions(opts)
+	ctx, cancel := context.WithCancel(parent)
+	t := &subtitleTranslation{
+		client:      client,
+		onUpdate:    onUpdate,
+		debounce:    opts.debounce,
+		timeout:     opts.timeout,
+		retryBase:   opts.retryBase,
+		retryMax:    opts.retryMax,
+		maxAttempts: opts.maxAttempts,
+		ctx:         ctx,
+		cancel:      cancel,
+		cache:       make(map[string]string),
+		failures:    make(map[string]subtitleTranslateFailure),
+		wake:        make(chan struct{}, 1),
+		done:        make(chan struct{}),
+	}
+	go t.run()
+	return t
+}
+
+// newSubtitleTranslationIfEnabled 统一开关逻辑：关闭时直接返回 nil，
+// 不调用 newClient、不创建 translate.Client、不启动 goroutine。
+func newSubtitleTranslationIfEnabled(parent context.Context, enabled bool, newClient func() subtitleTranslatorClient, onUpdate func(), opts subtitleTranslateOptions) *subtitleTranslation {
+	if !enabled || newClient == nil {
+		return nil
+	}
+	client := newClient()
+	if client == nil {
+		return nil
+	}
+	return newSubtitleTranslation(parent, client, onUpdate, opts)
+}
+
+func (t *subtitleTranslation) wakeWorker() {
+	select {
+	case t.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Update 更新当前完整源文本，立即返回可显示的文本（已缓存译文 + 未翻译部分原文 fallback），
+// 并唤醒后台 worker 调度新的翻译请求。该方法不做任何网络 I/O。
+func (t *subtitleTranslation) Update(source string) string {
+	t.mu.Lock()
+	changed := source != t.source
+	if changed {
+		t.source = source
+		t.version++
+		t.updatedAt = time.Now()
+	}
+	display := t.renderLocked(t.source)
+	t.lastDisplay = display
+	t.mu.Unlock()
+	if changed {
+		t.wakeWorker()
+	}
+	return display
+}
+
+// Display 返回当前源文本对应的最新可显示文本（译文优先，未翻译/失败段落退回原文）。
+func (t *subtitleTranslation) Display() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.renderLocked(t.source)
+}
+
+// Stop 取消后台 worker 及在途请求，不等待退出；缓存与当前文本保留供显示/复制。
+func (t *subtitleTranslation) Stop() {
+	if t.cancel != nil {
+		t.cancel()
+	}
+}
+
+// Close 取消并等待 worker 退出，确保停止/退出时不泄漏 goroutine。
+func (t *subtitleTranslation) Close() {
+	t.closeOnce.Do(func() {
+		if t.cancel != nil {
+			t.cancel()
+		}
+		<-t.done
+	})
+}
+
+// CancelInFlight 取消当前在途请求（轮换/重连时调用），但保留 worker 与已完成句缓存。
+func (t *subtitleTranslation) CancelInFlight() {
+	t.mu.Lock()
+	cancel := t.reqCancel
+	if cancel != nil {
+		t.reqInternalCancel = true
+	}
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (t *subtitleTranslation) renderLocked(source string) string {
+	if source == "" || !subtitleNeedsChineseTranslation(source) {
+		return source
+	}
+	segs := splitSubtitleSegments(source)
+	if len(segs) == 0 {
+		return source
+	}
+	var b strings.Builder
+	b.Grow(len(source))
+	for _, seg := range segs {
+		b.WriteString(seg.lead)
+		out := seg.core
+		if seg.core != "" && subtitleNeedsChineseTranslation(seg.core) {
+			if tr, ok := t.cache[seg.core]; ok && tr != "" {
+				out = tr
+			}
+		}
+		b.WriteString(out)
+		b.WriteString(seg.tail)
+	}
+	return b.String()
+}
+
+func (t *subtitleTranslation) currentTranslatableSegmentsLocked() map[string]bool {
+	set := make(map[string]bool)
+	if t.source == "" || !subtitleNeedsChineseTranslation(t.source) {
+		return set
+	}
+	for _, seg := range splitSubtitleSegments(t.source) {
+		if seg.core != "" && subtitleNeedsChineseTranslation(seg.core) {
+			set[seg.core] = true
+		}
+	}
+	return set
+}
+
+func (t *subtitleTranslation) currentCoreSetLocked() map[string]bool {
+	set := make(map[string]bool)
+	for _, seg := range splitSubtitleSegments(t.source) {
+		if seg.core != "" {
+			set[seg.core] = true
+		}
+	}
+	return set
+}
+
+func (t *subtitleTranslation) pruneCacheLocked() {
+	if len(t.cache) <= subtitleTranslateCacheLimit {
+		return
+	}
+	current := t.currentCoreSetLocked()
+	for key := range t.cache {
+		if !current[key] {
+			delete(t.cache, key)
+		}
+	}
+}
+
+func (t *subtitleTranslation) markFailureLocked(key string, now time.Time) {
+	f := t.failures[key]
+	f.attempts++
+	backoff := t.retryBase
+	steps := f.attempts - 1
+	if steps > 16 {
+		steps = 16
+	}
+	for i := 0; i < steps; i++ {
+		if backoff >= t.retryMax {
+			backoff = t.retryMax
+			break
+		}
+		backoff *= 2
+	}
+	if backoff > t.retryMax || backoff <= 0 {
+		backoff = t.retryMax
+	}
+	f.next = now.Add(backoff)
+	t.failures[key] = f
+}
+
+// planLocked 计算当前可立即发送的待翻译片段及下一次需要唤醒的等待时间。
+// 返回的 wait < 0 表示当前没有待翻译任务，只需等待新的 Update。
+func (t *subtitleTranslation) planLocked(now time.Time) (subtitleTranslatePlan, time.Duration) {
+	if t.source == "" || !subtitleNeedsChineseTranslation(t.source) {
+		return subtitleTranslatePlan{}, -1
+	}
+	segs := splitSubtitleSegments(t.source)
+	var keys []string
+	seen := make(map[string]bool)
+	wait := time.Duration(-1)
+	for _, seg := range segs {
+		core := seg.core
+		if core == "" || !subtitleNeedsChineseTranslation(core) {
+			continue
+		}
+		if tr, ok := t.cache[core]; ok && tr != "" {
+			continue
+		}
+		f, failed := t.failures[core]
+		if failed && f.attempts >= t.maxAttempts {
+			continue
+		}
+		var eligible time.Time
+		if seg.complete {
+			eligible = t.updatedAt
+		} else {
+			eligible = t.updatedAt.Add(t.debounce)
+		}
+		if failed && f.next.After(eligible) {
+			eligible = f.next
+		}
+		if !now.Before(eligible) {
+			if !seen[core] {
+				seen[core] = true
+				keys = append(keys, core)
+			}
+			continue
+		}
+		d := eligible.Sub(now)
+		if wait < 0 || d < wait {
+			wait = d
+		}
+	}
+	if len(keys) > 0 {
+		return subtitleTranslatePlan{keys: keys}, 0
+	}
+	return subtitleTranslatePlan{}, wait
+}
+
+func (t *subtitleTranslation) run() {
+	defer close(t.done)
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+	for {
+		t.mu.Lock()
+		if t.ctx.Err() != nil {
+			t.mu.Unlock()
+			return
+		}
+		plan, wait := t.planLocked(time.Now())
+		t.mu.Unlock()
+
+		if len(plan.keys) > 0 {
+			t.execute(plan)
+			continue
+		}
+
+		var timerCh <-chan time.Time
+		if wait >= 0 {
+			if wait < time.Millisecond {
+				wait = time.Millisecond
+			}
+			timer.Reset(wait)
+			timerCh = timer.C
+		}
+		select {
+		case <-t.ctx.Done():
+			if timerCh != nil && !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-t.wake:
+			if timerCh != nil && !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timerCh:
+		}
+	}
+}
+
+func (t *subtitleTranslation) execute(plan subtitleTranslatePlan) {
+	reqCtx, cancel := context.WithTimeout(t.ctx, t.timeout)
+	t.mu.Lock()
+	if t.ctx.Err() != nil {
+		t.mu.Unlock()
+		cancel()
+		return
+	}
+	t.reqCancel = cancel
+	t.reqInternalCancel = false
+	t.mu.Unlock()
+
+	results, err := t.client.TranslateToChinese(reqCtx, plan.keys)
+
+	t.mu.Lock()
+	internalCanceled := t.reqInternalCancel
+	t.reqCancel = nil
+	t.reqInternalCancel = false
+	t.mu.Unlock()
+	cancel()
+
+	if t.ctx.Err() != nil {
+		return
+	}
+
+	now := time.Now()
+	emit := false
+	t.mu.Lock()
+	if t.ctx.Err() != nil {
+		t.mu.Unlock()
+		return
+	}
+	current := t.currentTranslatableSegmentsLocked()
+	if err != nil {
+		// 轮换/重连触发的主动取消不算失败、不消耗重试次数，立即按最新目标重新调度。
+		if !internalCanceled {
+			for _, key := range plan.keys {
+				if current[key] {
+					t.markFailureLocked(key, now)
+				}
+			}
+		}
+		t.mu.Unlock()
+		return
+	}
+	if len(results) != len(plan.keys) {
+		for _, key := range plan.keys {
+			if current[key] {
+				t.markFailureLocked(key, now)
+			}
+		}
+		t.mu.Unlock()
+		return
+	}
+	for i, key := range plan.keys {
+		// 源文本已修订时，旧片段的译文直接丢弃，绝不覆盖当前字幕。
+		if !current[key] {
+			continue
+		}
+		tr := strings.TrimSpace(results[i])
+		if tr == "" {
+			t.markFailureLocked(key, now)
+			continue
+		}
+		t.cache[key] = tr
+		delete(t.failures, key)
+	}
+	t.pruneCacheLocked()
+	display := t.renderLocked(t.source)
+	if display != t.lastDisplay {
+		t.lastDisplay = display
+		emit = true
+	}
+	t.mu.Unlock()
+
+	if emit && t.onUpdate != nil && t.ctx.Err() == nil {
+		t.onUpdate()
+	}
+}

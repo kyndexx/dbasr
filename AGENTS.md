@@ -17,6 +17,7 @@ This project is a Go 1.24 module (`online_asr_go`) with no external build depend
 │   └── opus.dll          # Embedded via //go:embed, never extracted to disk
 ├── sami/                 # SAMI wire-protocol encode/decode
 ├── store/                # Registry storage: credentials/hotkey/autostart/audio/subtitle config
+├── translate/            # Doubao IME official text translation client (optional subtitle zh translation)
 ├── tray/                 # Windows UI (translucent overlay, subtitle, waveform, settings, mic picker, icons, clipboard)
 ├── go.mod / go.sum
 ├── build.bat             # Windows build script (single GUI exe)
@@ -80,6 +81,8 @@ This repository is developed by an orchestrating agent that splits work across p
 - `results[0]` is the cumulative session transcript and may be revised mid-session; never treat intermediate results as append-only increments or concatenate `results[1..]` (duplicate tracks).
 - Language support is a single auto-detect bilingual model: Chinese (incl. some dialect accents) + English + mixed Chinese/English; there is no language mode/parameter, and Japanese/Korean etc. are unsupported. The ASR session has no English→Chinese translation option (translation is a separate official text tool/backend).
 - Long live-subtitle sessions: rotate around every ~60s or 160–300 chars (hard max 120s), `FinishSession` with ~3s timeout, replay last ~2s after reconnect with text overlap dedupe.
+- ASR itself has no translation/language options in the latest official 1.5.10 client either; official "翻译" is a separate tool calling `POST https://ime.doubao.com/api/v2/tools/translate` (currently anonymous, non-streaming JSON: `source_language=0,target_language=185,text_list=[...]`; batch response `translation_list`; rate-limit codes/empty translation need retry). Optional subtitle "自动翻译为中文" (default off, registry `SubtitleTranslateToChinese`) debounces stable source segments, caches translated sentences, falls back to original on error and never blocks ASR.
+- Official "云识别" is not an ASR engine switch: app has cloud association/input (cloud lexicon/prediction) and a local offline Android native ASR model; online cloud ASR is default and no cloud/offline toggle exists in the ASR protocol.
 
 ## Commit & Pull Request Guidelines
 

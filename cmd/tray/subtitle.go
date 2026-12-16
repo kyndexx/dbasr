@@ -470,6 +470,11 @@ type subtitleRun struct {
 	stopping bool
 	status   string
 	level    tray.OverlayLevel
+
+	// displayMu 串行化悬浮窗/托盘字幕推送：ASR 更新与翻译异步回调
+	// 都从最新状态刷新显示，避免旧译文或旧文本覆盖新字幕。
+	displayMu  sync.Mutex
+	translator *subtitleTranslation // 仅在开启自动翻译时创建；受 mu 保护
 }
 
 func newSubtitleRun(eng *Engine) *subtitleRun {
@@ -493,12 +498,49 @@ func newSubtitleRun(eng *Engine) *subtitleRun {
 	}
 }
 
+// initTranslation 在字幕开始时读取一次配置；关闭时完全不创建客户端。
+func (r *subtitleRun) initTranslation() {
+	cfg, err := store.LoadSubtitleConfig()
+	if err != nil {
+		log.Printf("[SUB][TRANS] load config failed: %v", err)
+		return
+	}
+	tr := newSubtitleTranslationIfEnabled(
+		r.stopCtx,
+		cfg.TranslateToChinese,
+		subtitleNewTranslateClient,
+		r.onTranslationUpdate,
+		defaultSubtitleTranslateOptions(),
+	)
+	if tr == nil {
+		return
+	}
+	r.mu.Lock()
+	r.translator = tr
+	r.mu.Unlock()
+	log.Printf("[SUB][TRANS] enabled translate-to-chinese")
+}
+
 func (r *subtitleRun) start() {
+	r.initTranslation()
 	app := r.eng.app
 	app.SetSubtitleFullText("")
 	app.ShowSubtitleOverlay(subtitleStatusListening, "", tray.OverlayRecording)
 	app.SetSubtitleActive(true)
 	go r.run()
+}
+
+func (r *subtitleRun) onTranslationUpdate() {
+	r.refreshDisplay()
+}
+
+func (r *subtitleRun) cancelTranslationInFlight() {
+	r.mu.Lock()
+	tr := r.translator
+	r.mu.Unlock()
+	if tr != nil {
+		tr.CancelInFlight()
+	}
 }
 
 func (r *subtitleRun) stopRequested() bool {
@@ -525,7 +567,15 @@ func (r *subtitleRun) requestStop(status string, level tray.OverlayLevel) {
 		r.status = status
 		r.level = level
 		full := r.text.full()
+		translator := r.translator
+		if translator != nil {
+			// 停止时保留当前最优显示文本（已翻译部分 + 未翻译 fallback）供复制/显示。
+			full = translator.Display()
+		}
 		r.mu.Unlock()
+		if translator != nil {
+			translator.Stop()
+		}
 
 		r.captureCancel()
 		close(r.stopCh)
@@ -578,11 +628,27 @@ func (r *subtitleRun) pushDisplay(full string) {
 	app.SetSubtitleText(tailWindow(full, subtitleTailRunes))
 }
 
+// refreshDisplay 从最新源文本/译文缓存刷新悬浮窗与“复制全部字幕”。
+func (r *subtitleRun) refreshDisplay() {
+	r.displayMu.Lock()
+	defer r.displayMu.Unlock()
+	r.mu.Lock()
+	full := r.text.full()
+	if r.translator != nil {
+		full = r.translator.Display()
+	}
+	r.mu.Unlock()
+	r.pushDisplay(full)
+}
+
 func (r *subtitleRun) applySegmentResult(text string) {
 	r.mu.Lock()
 	full := r.text.setSegment(text)
+	if r.translator != nil {
+		r.translator.Update(full)
+	}
 	r.mu.Unlock()
-	r.pushDisplay(full)
+	r.refreshDisplay()
 	r.setStatusIfNotStopping(subtitleStatusListening, tray.OverlayRecording)
 }
 
@@ -591,8 +657,11 @@ func (r *subtitleRun) applySegmentResult(text string) {
 func (r *subtitleRun) commitSegment(override string) string {
 	r.mu.Lock()
 	full := r.text.commitSegment(override)
+	if r.translator != nil {
+		r.translator.Update(full)
+	}
 	r.mu.Unlock()
-	r.pushDisplay(full)
+	r.refreshDisplay()
 	return full
 }
 
@@ -636,8 +705,18 @@ func (r *subtitleRun) finalize() {
 	if r.captureCancel != nil {
 		r.captureCancel()
 	}
+	r.mu.Lock()
+	translator := r.translator
+	r.mu.Unlock()
+	if translator != nil {
+		translator.Stop()
+	}
 	if r.captureStarted.Load() {
 		<-r.captureDone
+	}
+	if translator != nil {
+		// 等待后台翻译 goroutine 退出，防止停止/强制中止/退出时泄漏。
+		translator.Close()
 	}
 	app := r.eng.app
 	app.SetOverlayAudioLevel(0)
@@ -878,6 +957,8 @@ func (r *subtitleRun) loop() {
 			return
 
 		case subtitleExitRotate:
+			// 轮换时取消在途旧请求，但保留已完成句译文缓存供新段续接。
+			r.cancelTranslationInFlight()
 			boundary := cs.cursor
 			res, ferr := r.finishSession()
 			if ferr != nil {
@@ -897,6 +978,8 @@ func (r *subtitleRun) loop() {
 			if cs.gotResult || time.Since(cs.connectedSince) >= subtitleStableConnDuration {
 				attempt = 0
 			}
+			// 重连取消在途翻译请求；源文本缓冲与已完成句译文缓存保留。
+			r.cancelTranslationInFlight()
 			boundary := cs.cursor
 			r.commitSegment("")
 			oldest := r.hist.oldest()

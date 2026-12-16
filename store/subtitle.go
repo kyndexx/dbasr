@@ -37,6 +37,8 @@ const (
 	valueSubtitlePosX         = "SubtitlePosX"
 	valueSubtitlePosY         = "SubtitlePosY"
 	valueSubtitleHasCustomPos = "SubtitleHasCustomPos"
+
+	valueSubtitleTranslateToChinese = "SubtitleTranslateToChinese"
 )
 
 // SubtitleConfig 保存实时字幕悬浮窗的快捷键、外观与位置设置。
@@ -52,6 +54,8 @@ type SubtitleConfig struct {
 	PosX         int
 	PosY         int
 	HasCustomPos bool
+
+	TranslateToChinese bool // 自动将英文识别结果翻译为中文，默认关闭
 }
 
 // DefaultSubtitleConfig 返回实时字幕的默认配置。
@@ -64,6 +68,8 @@ func DefaultSubtitleConfig() SubtitleConfig {
 		Width:        SubtitleDefaultWidth,
 		ClickThrough: false,
 		Locked:       false,
+
+		TranslateToChinese: false,
 	}
 }
 
@@ -182,6 +188,9 @@ func LoadSubtitleConfig() (SubtitleConfig, error) {
 	if v, ok := read(valueSubtitleHasCustomPos); ok {
 		cfg.HasCustomPos = parseSubtitleBool(v, cfg.HasCustomPos)
 	}
+	if v, ok := read(valueSubtitleTranslateToChinese); ok {
+		cfg.TranslateToChinese = parseSubtitleBool(v, cfg.TranslateToChinese)
+	}
 	return cfg, nil
 }
 
@@ -208,6 +217,7 @@ func SaveSubtitleConfig(cfg SubtitleConfig) error {
 		{valueSubtitlePosX, strconv.Itoa(cfg.PosX)},
 		{valueSubtitlePosY, strconv.Itoa(cfg.PosY)},
 		{valueSubtitleHasCustomPos, formatSubtitleBool(cfg.HasCustomPos)},
+		{valueSubtitleTranslateToChinese, formatSubtitleBool(cfg.TranslateToChinese)},
 	}
 	for _, v := range values {
 		if err := setString(hKey, v.name, v.value); err != nil {
