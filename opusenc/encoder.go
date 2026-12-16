@@ -8,22 +8,27 @@ import (
 )
 
 var (
-	opusOnce sync.Once
-	opusDLL  *syscall.LazyDLL
+	opusOnce    sync.Once
+	opusLoadErr error
+	opusDLL     *syscall.LazyDLL
 
-	procEncoderCreate *syscall.LazyProc
-	procEncode        *syscall.LazyProc
+	procEncoderCreate  *syscall.LazyProc
+	procEncode         *syscall.LazyProc
 	procEncoderDestroy *syscall.LazyProc
 )
 
 func loadOpus() error {
 	opusOnce.Do(func() {
 		opusDLL = syscall.NewLazyDLL("opus.dll")
+		if err := opusDLL.Load(); err != nil {
+			opusLoadErr = err
+			return
+		}
 		procEncoderCreate = opusDLL.NewProc("opus_encoder_create")
 		procEncode = opusDLL.NewProc("opus_encode")
 		procEncoderDestroy = opusDLL.NewProc("opus_encoder_destroy")
 	})
-	return nil
+	return opusLoadErr
 }
 
 const (
@@ -43,6 +48,7 @@ const (
 
 type Encoder struct {
 	ptr uintptr
+	out []byte
 }
 
 func NewEncoder(sampleRate, channels int, app Application) (*Encoder, error) {
@@ -72,8 +78,11 @@ func (e *Encoder) Encode(pcm []int16) ([]byte, error) {
 		return nil, fmt.Errorf("empty PCM data")
 	}
 
-	maxDataBytes := 4000
-	out := make([]byte, maxDataBytes)
+	const maxDataBytes = 4000
+	if cap(e.out) < maxDataBytes {
+		e.out = make([]byte, maxDataBytes)
+	}
+	out := e.out[:maxDataBytes]
 
 	n, _, _ := procEncode.Call(
 		e.ptr,
@@ -91,6 +100,7 @@ func (e *Encoder) Encode(pcm []int16) ([]byte, error) {
 	if bytesWritten > maxDataBytes {
 		bytesWritten = maxDataBytes
 	}
+	// 返回的切片复用了内部缓冲，调用方需在下一次 Encode 前消费或复制。
 	return out[:bytesWritten], nil
 }
 

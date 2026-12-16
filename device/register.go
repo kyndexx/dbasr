@@ -108,30 +108,50 @@ func (c *DeviceCredentials) Register() error {
 	bodyJSON, _ := json.Marshal(body)
 	reqURL := RegisterURL + "?" + params.Encode()
 
-	req, _ := http.NewRequest("POST", reqURL, strings.NewReader(string(bodyJSON)))
+	req, err := http.NewRequest("POST", reqURL, strings.NewReader(string(bodyJSON)))
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
 	req.Header.Set("User-Agent", ua())
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("http post: %w", err)
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read body: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("register http=%d body=%s", resp.StatusCode, string(respBody))
+	}
 	var result struct {
-		DeviceID  int `json:"device_id"`
-		InstallID int `json:"install_id"`
+		DeviceID    int    `json:"device_id"`
+		InstallID   int    `json:"install_id"`
+		DeviceIDStr string `json:"device_id_str"`
+		InstallStr  string `json:"install_id_str"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return fmt.Errorf("parse body=%s: %w", string(respBody), err)
 	}
-	if result.DeviceID == 0 {
+	deviceID := fmt.Sprintf("%d", result.DeviceID)
+	if result.DeviceID == 0 && result.DeviceIDStr != "" && result.DeviceIDStr != "0" {
+		deviceID = result.DeviceIDStr
+	}
+	if deviceID == "0" || deviceID == "" {
 		return fmt.Errorf("register failed: body=%s", string(respBody))
 	}
+	installID := fmt.Sprintf("%d", result.InstallID)
+	if result.InstallID == 0 && result.InstallStr != "" {
+		installID = result.InstallStr
+	}
 
-	c.DeviceID = fmt.Sprintf("%d", result.DeviceID)
-	c.InstallID = fmt.Sprintf("%d", result.InstallID)
+	c.DeviceID = deviceID
+	c.InstallID = installID
 	return nil
 }
 

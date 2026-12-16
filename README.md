@@ -19,7 +19,7 @@ cd doubaoime-asr
 
 ```powershell
 set CGO_ENABLED=0
-go build -o doubaoime.exe ./cmd/tray/...
+go build -trimpath -ldflags "-H=windowsgui -s -w" -o doubaoime.exe ./cmd/tray/...
 ```
 
 > 纯 Go 构建，无需 CGO / MinGW / opus 头文件等任何第三方工具。
@@ -37,9 +37,11 @@ go build -o doubaoime.exe ./cmd/tray/...
 | 操作 | 效果 |
 |------|------|
 | `Alt+H` | 开始/停止录音 |
-| 说话中 | 实时显示识别中间结果 |
-| 停止后 | 最终结果自动输入到当前窗口 |
-| `Ctrl+C` | 退出程序 |
+| 说话中 | 悬浮窗实时显示识别结果 |
+| 停止后 | 最终结果自动输入到当前窗口（若窗口已切换则复制到剪贴板并提示） |
+| 托盘图标 | 右键菜单可开始/停止录音、复制上次结果、退出 |
+
+程序以无控制台窗口的 GUI 方式运行，日志写入程序同目录的 `doubaoime.log`。
 
 ### 自定义热键
 

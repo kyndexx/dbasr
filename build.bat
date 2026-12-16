@@ -5,5 +5,5 @@ REM  不需要 CGO / MinGW / opus 头文件
 REM ============================================
 
 set CGO_ENABLED=0
-go build -o doubaoime.exe ./cmd/tray/...
+go build -trimpath -ldflags "-H=windowsgui -s -w" -o doubaoime.exe ./cmd/tray/...
 echo Build complete: doubaoime.exe

@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"online_asr_go/asr"
@@ -21,89 +25,120 @@ const (
 	frameDuration = 20 // ms
 )
 
-type Engine struct {
-	creds *device.DeviceCredentials
-	app   *tray.App
+type audioFrame struct {
+	data []byte
+	ts   int64
+}
 
-	mu           sync.Mutex
-	running      bool
-	targetHwnd   uintptr // foreground window when hotkey pressed
-	cancel       context.CancelFunc
-	client       *asr.Client
-	opusEnc      *asr.OpusEncoder
-	finalText    string
-	listenerDone chan struct{}
+type session struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	audioCh       chan audioFrame
+	captureDone   chan struct{}
+	listenerDone  chan struct{}
+	senderDone    chan struct{}
+	dropped       atomic.Uint64
+	captureFailed atomic.Bool
+}
+
+type engineState int
+
+const (
+	stateIdle engineState = iota
+	stateStarting
+	stateRecording
+	stateCanceling
+	stateFinishing
+)
+
+type Engine struct {
+	creds  *device.DeviceCredentials
+	app    *tray.App
+	client *asr.Client
+
+	mu         sync.Mutex
+	state      engineState
+	sess       *session
+	targetHwnd uintptr
+	lastText   string
+	gen        uint64
+}
+
+func setupLogging() func() {
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.Lshortfile)
+	exe, err := os.Executable()
+	if err != nil {
+		return func() {}
+	}
+	logPath := filepath.Join(filepath.Dir(exe), "doubaoime.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return func() {}
+	}
+	var w io.Writer = f
+	if _, err := os.Stderr.Stat(); err == nil {
+		w = io.MultiWriter(f, os.Stderr)
+	}
+	log.SetOutput(w)
+	return func() { f.Close() }
+}
+
+func defaultCredPath() string {
+	if len(os.Args) > 1 {
+		return os.Args[1]
+	}
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), "reg.json")
+	}
+	return "reg.json"
 }
 
 func main() {
-	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.Lshortfile)
+	closeLog := setupLogging()
+	defer closeLog()
 
-	credPath := "reg.json"
-	if len(os.Args) > 1 {
-		credPath = os.Args[1]
+	if !tray.EnsureSingleInstance("Local\\DoubaoIMEASR") {
+		log.Printf("[INIT] already running")
+		tray.ShowMessage("豆包语音输入", "程序已在运行中。", false)
+		return
 	}
 
-	creds := loadOrRegister(credPath)
-	log.Printf("[INIT] DeviceID=%s Token=%s...", creds.DeviceID, creds.Token[:min(8, len(creds.Token))])
+	credPath := defaultCredPath()
+	creds, err := loadOrRegister(credPath)
+	if err != nil {
+		log.Printf("[AUTH] init failed: %v", err)
+		tray.ShowMessage("豆包语音输入", "初始化设备失败，请检查网络后重试。\n"+err.Error(), true)
+		return
+	}
+	log.Printf("[INIT] DeviceID=%s", creds.DeviceID)
 
-	eng := &Engine{creds: creds}
 	app := tray.NewApp()
-	eng.app = app
-
-	// Create persistent ASR client (connection stays alive between sessions)
 	cfg := asr.DefaultConfig()
-	cfg.DeviceID = eng.creds.DeviceID
-	cfg.InstallID = eng.creds.InstallID
-	cfg.Token = eng.creds.Token
+	cfg.DeviceID = creds.DeviceID
+	cfg.InstallID = creds.InstallID
+	cfg.Token = creds.Token
 	cfg.AppName = "com.miui.notes"
 	cfg.DeviceBrand = "xiaomi"
 	cfg.DeviceModel = "Redmi Note 7"
 	cfg.OSVersion = "9"
 
-	persistentClient := asr.NewClient(cfg)
-	eng.mu.Lock()
-	eng.client = persistentClient
-	eng.mu.Unlock()
-
-	// Connect at startup (persistent WebSocket, ~3s delay on first use, then instant)
-	ctx := context.Background()
-	log.Printf("[INIT] Establishing persistent WebSocket connection...")
-	if err := persistentClient.EnsureConnected(ctx); err != nil {
-		log.Printf("[WARN] Initial connection failed: %v (will retry on use)", err)
-	} else {
-		log.Printf("[INIT] Persistent connection established")
+	eng := &Engine{
+		creds:  creds,
+		app:    app,
+		client: asr.NewClient(cfg),
 	}
+	app.OnStart(eng.onStart)
+	app.OnStop(eng.onStop)
 
-	app.OnStart(func() {
-		eng.mu.Lock()
-		if eng.running {
-			eng.mu.Unlock()
-			log.Printf("[SKIP] already running")
-			return
-		}
-		eng.running = true
-		eng.mu.Unlock()
-
-		// Capture the foreground window NOW (before any overlay)
-		eng.targetHwnd = tray.GetForegroundWindow()
-		log.Printf("[START] targetHwnd=%d", eng.targetHwnd)
-
-		go eng.beginASR()
-	})
-
-	app.OnStop(func() {
-		go eng.endASR()
-	})
-
-	log.Printf("[READY] 豆包语音输入 - Alt+H 录音")
+	log.Printf("[READY] 豆包语音输入 - 按热键开始/停止录音")
 	if err := app.Run(); err != nil {
 		log.Printf("[MAIN] Run() returned: %v", err)
-		log.Printf("[MAIN] Program will exit now")
-		log.Fatalf("Run: %v", err)
+		tray.ShowMessage("豆包语音输入", "程序异常退出：\n"+err.Error(), true)
 	}
 }
 
-func loadOrRegister(path string) *device.DeviceCredentials {
+func loadOrRegister(path string) (*device.DeviceCredentials, error) {
 	if data, err := os.ReadFile(path); err == nil {
 		var c device.DeviceCredentials
 		if json.Unmarshal(data, &c) == nil && c.DeviceID != "" {
@@ -116,233 +151,350 @@ func loadOrRegister(path string) *device.DeviceCredentials {
 				}
 			}
 			log.Printf("[AUTH] Loaded %s", path)
-			return &c
+			return &c, nil
 		}
 	}
 	log.Printf("[AUTH] %s not found, registering...", path)
 	c := device.NewCredentials()
 	if err := c.Register(); err != nil {
-		log.Fatalf("Register: %v", err)
+		return nil, err
 	}
 	if err := c.GetToken(); err != nil {
-		log.Fatalf("GetToken: %v", err)
+		return nil, err
 	}
 	data, _ := json.MarshalIndent(c, "", "  ")
-	os.WriteFile(path, data, 0644)
-	log.Printf("[AUTH] Registered! DeviceID=%s Token=%s...", c.DeviceID, c.Token[:min(8, len(c.Token))])
-	return c
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		log.Printf("[AUTH] save credentials failed: %v", err)
+	}
+	log.Printf("[AUTH] Registered! DeviceID=%s", c.DeviceID)
+	return c, nil
 }
 
-func (eng *Engine) beginASR() {
-	// Reset previous result immediately
+func (eng *Engine) onStart() {
 	eng.mu.Lock()
-	eng.finalText = ""
-	eng.mu.Unlock()
-
+	if eng.state != stateIdle {
+		eng.mu.Unlock()
+		eng.app.ResetRecording()
+		return
+	}
+	target := tray.GetForegroundWindow()
 	ctx, cancel := context.WithCancel(context.Background())
-	eng.mu.Lock()
-	eng.cancel = cancel
+	s := &session{ctx: ctx, cancel: cancel}
+	eng.state = stateStarting
+	eng.sess = s
+	eng.targetHwnd = target
+	eng.lastText = ""
+	eng.gen++
+	gen := eng.gen
+	// 热键按下立即显示悬浮窗，随后采集与建连并行
+	eng.app.ShowOverlayAt("正在准备…", "请稍候…", tray.OverlayPreparing, target)
 	eng.mu.Unlock()
-
-	enc, err := asr.NewOpusEncoder(sampleRate, channels, frameDuration)
-	if err != nil {
-		log.Printf("[ERR] Opus init: %v", err)
-		eng.cleanup()
-		eng.app.HideOverlay()
-		// Reset recording state so hotkey stays in sync
-		eng.app.ResetRecording()
-		return
-	}
-	eng.mu.Lock()
-	eng.opusEnc = enc
-	eng.mu.Unlock()
-
-	eng.mu.Lock()
-	client := eng.client
-	eng.mu.Unlock()
-
-	if client == nil {
-		log.Printf("[ERR] No client available")
-		eng.cleanup()
-		eng.app.HideOverlay()
-		// Reset recording state so hotkey stays in sync
-		eng.app.ResetRecording()
-		return
-	}
-
-	// Reconnect if needed, then start session
-	if err := client.EnsureConnected(ctx); err != nil {
-		log.Printf("[ERR] Connect: %v", err)
-		eng.cleanup()
-		eng.app.HideOverlay()
-		// Reset recording state so hotkey stays in sync
-		eng.app.ResetRecording()
-		return
-	}
-	log.Printf("[CONNECT] Starting session...")
-	if err := client.StartSession(ctx); err != nil {
-		log.Printf("[ERR] Session: %v", err)
-		eng.cleanup()
-		eng.app.HideOverlay()
-		// Reset recording state so hotkey stays in sync
-		eng.app.ResetRecording()
-		return
-	}
-
-	// WebSocket is ready! Now show the overlay
-	eng.app.ShowOverlay("🎤 录音中...")
-	log.Printf("[OVERLAY] Shown")
-
-	frameCount := 0
-
-	// Start mic capture in background
-	go func() {
-		err := mic.SimpleCaptureRecord(sampleRate, channels, frameDuration, 300,
-			func(pcm []byte) error {
-				select {
-				case <-ctx.Done():
-					return context.Canceled
-				default:
-				}
-				opusData, err := enc.Encode(pcm)
-				if err != nil {
-					return nil // skip bad frames
-				}
-				state := sami.FrameStateMiddle
-				if frameCount == 0 {
-					state = sami.FrameStateFirst
-				}
-				client.SendOpusFrame(opusData, state, time.Now().UnixMilli())
-				frameCount++
-				return nil
-			},
-		)
-		if err != nil && err != context.Canceled {
-			log.Printf("[MIC] capture error: %v", err)
-		}
-		log.Printf("[MIC] Capture stopped, sent %d frames", frameCount)
-	}()
-
-	// Listen for results: 录音过程中只更新悬浮窗并缓存最新累计文本，
-	// 等服务端返回终稿后在 endASR 里一次性输入到焦点窗口，避免重复上屏。
-	listenerDone := make(chan struct{})
-	eng.mu.Lock()
-	eng.listenerDone = listenerDone
-	eng.mu.Unlock()
-	go func() {
-		defer close(listenerDone)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case r, ok := <-client.Results():
-				if !ok {
-					return
-				}
-				switch r.Type {
-				case asr.RespInterimResult:
-					eng.mu.Lock()
-					eng.finalText = r.Text
-					eng.mu.Unlock()
-					eng.app.SetOverlayText(r.Text)
-				case asr.RespFinalResult:
-					eng.mu.Lock()
-					eng.finalText = r.Text
-					eng.mu.Unlock()
-					eng.app.SetOverlayText(r.Text)
-				case asr.RespError:
-					log.Printf("[ERR] %s", r.Error)
-					eng.app.SetOverlayText("错误: " + r.Error)
-				}
-			}
-		}
-	}()
+	log.Printf("[START] targetHwnd=%d gen=%d", target, gen)
+	go eng.startSession(s)
 }
 
-func (eng *Engine) endASR() {
-	// Ensure we don't crash the program
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("[PANIC] endASR: %v", r)
-		}
-		log.Printf("[ENDASR] Goroutine finished")
-	}()
-	// 1. Hide overlay immediately
-	eng.app.HideOverlay()
-	log.Printf("[STOP] Ending ASR...")
-
-	// 2. Cancel capture context
+func (eng *Engine) onStop() {
 	eng.mu.Lock()
-	if eng.cancel != nil {
-		eng.cancel()
-		eng.cancel = nil
-	}
-	listenerDone := eng.listenerDone
-	eng.listenerDone = nil
-	eng.mu.Unlock()
-
-	// 等结果监听协程退出，避免它和 FinishSession 抢同一个 resultCh 丢掉终稿
-	if listenerDone != nil {
-		<-listenerDone
-	}
-
-	// 3. Wait for capture to finish processing
-	time.Sleep(500 * time.Millisecond)
-
-	// 4. Finish session and get result (capture client under lock, then unlock before network call)
-	var result string
-	var asrClient *asr.Client
-	eng.mu.Lock()
-	asrClient = eng.client
-	eng.mu.Unlock()
-
-	if asrClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		r, err := asrClient.FinishSession(ctx)
-		// Keep the connection alive for next session (don't Close())
-		// asrClient.Close()
-		if err == nil && r != "" {
-			result = r
-			log.Printf("[FINISH] Result from server: %s", r)
-		} else if err != nil {
-			log.Printf("[FINISH] FinishSession error: %v", err)
+	switch eng.state {
+	case stateStarting:
+		eng.state = stateCanceling
+		if eng.sess != nil {
+			eng.sess.cancel()
 		}
-	}
-
-	// 5. Fallback to finalText (from interim results)
-	if result == "" {
-		eng.mu.Lock()
-		result = eng.finalText
+		eng.mu.Unlock()
+		log.Printf("[STOP] canceling startup")
+	case stateRecording:
+		eng.state = stateFinishing
+		s := eng.sess
+		text := eng.lastText
+		if text == "" {
+			text = "正在处理语音…"
+		}
+		eng.app.UpdateOverlay("识别中…", text, tray.OverlayWorking)
+		eng.mu.Unlock()
+		log.Printf("[STOP] Ending ASR...")
+		go eng.finishSession(s)
+	default:
 		eng.mu.Unlock()
 	}
-
-	// 6. 输入最终识别结果到当前焦点窗口
-	if result != "" {
-		log.Printf("[INPUT] Sending final result: %s", result)
-		tray.SendText(result)
-	} else {
-		log.Printf("[INPUT] No text to send")
-	}
-
-	// 7. Cleanup
-	eng.cleanup()
-	eng.app.HideOverlay()
-	// Reset recording state so hotkey stays in sync
-	eng.app.ResetRecording()
 }
 
-func (eng *Engine) cleanup() {
+func (eng *Engine) startSession(s *session) {
+	s.audioCh = make(chan audioFrame, 256) // 约 5 秒开头音频缓冲
+	s.captureDone = make(chan struct{})
+	enc, err := asr.NewOpusEncoder(sampleRate, channels, frameDuration)
+	if err != nil {
+		close(s.audioCh)
+		close(s.captureDone)
+		eng.failStart(s, "初始化失败", "音频编码不可用", false, err)
+		return
+	}
+
+	// 先启动采集，把建连期间的语音缓存下来，避免吞掉开头
+	go eng.captureLoop(s, enc)
+
+	log.Printf("[CONNECT] Starting session...")
+	if err := eng.client.StartSession(s.ctx); err != nil {
+		eng.failStart(s, "连接失败", "无法连接语音服务，请重试", errors.Is(err, context.Canceled), err)
+		return
+	}
+
 	eng.mu.Lock()
-	defer eng.mu.Unlock()
-	if eng.cancel != nil {
-		eng.cancel()
-		eng.cancel = nil
+	if eng.state != stateStarting || eng.sess != s {
+		eng.mu.Unlock()
+		s.cancel()
+		eng.failStart(s, "已取消", "", true, nil)
+		return
 	}
-	// Note: client stays alive for the next session (persistent connection)
-	if eng.opusEnc != nil {
-		eng.opusEnc.Close()
-		eng.opusEnc = nil
+	if s.captureFailed.Load() {
+		eng.mu.Unlock()
+		s.cancel()
+		eng.failStart(s, "麦克风不可用", "请检查麦克风设备和权限", false, nil)
+		return
 	}
-	eng.running = false
+	s.listenerDone = make(chan struct{})
+	s.senderDone = make(chan struct{})
+	eng.state = stateRecording
+	eng.app.UpdateOverlay("录音中", "请开始说话…", tray.OverlayRecording)
+	go eng.listenLoop(s)
+	go eng.sendLoop(s)
+	eng.mu.Unlock()
+	log.Printf("[OVERLAY] Shown")
+}
+
+func (eng *Engine) failStart(s *session, status, detail string, canceled bool, cause error) {
+	if cause != nil {
+		log.Printf("[ERR] %s: %v", status, cause)
+	}
+	canceled = canceled || errors.Is(cause, context.Canceled) || s.ctx.Err() != nil
+	s.cancel()
+	if s.listenerDone != nil {
+		<-s.listenerDone
+	}
+	if s.captureDone != nil {
+		<-s.captureDone
+	}
+	if s.senderDone != nil {
+		<-s.senderDone
+	}
+
+	eng.mu.Lock()
+	if eng.sess == s {
+		eng.sess = nil
+		eng.state = stateIdle
+	}
+	gen := eng.gen
+	if canceled {
+		eng.app.HideOverlay()
+	} else {
+		eng.app.UpdateOverlay(status, detail, tray.OverlayError)
+	}
+	eng.mu.Unlock()
+	eng.app.ResetRecording()
+	if !canceled {
+		eng.scheduleHide(gen, 2600*time.Millisecond)
+	}
+}
+
+func (eng *Engine) captureLoop(s *session, enc *asr.OpusEncoder) {
+	defer func() {
+		enc.Close()
+		close(s.audioCh)
+		close(s.captureDone)
+	}()
+
+	startMs := time.Now().UnixMilli()
+	var frameIdx int64
+	err := mic.CaptureRecord(s.ctx, sampleRate, channels, frameDuration, func(pcm []byte) error {
+		select {
+		case <-s.ctx.Done():
+			return context.Canceled
+		default:
+		}
+		opusData, encErr := enc.Encode(pcm)
+		if encErr != nil {
+			return nil // skip bad frame
+		}
+		ts := startMs + frameIdx*int64(frameDuration)
+		frameIdx++
+		f := audioFrame{data: opusData, ts: ts}
+		select {
+		case s.audioCh <- f:
+		default:
+			// 队列满时丢最旧帧，保证延迟不累积
+			s.dropped.Add(1)
+			select {
+			case <-s.audioCh:
+			default:
+			}
+			select {
+			case s.audioCh <- f:
+			default:
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("[MIC] capture error: %v", err)
+		s.captureFailed.Store(true)
+		eng.app.SetOverlayStatus("麦克风异常", tray.OverlayError)
+	}
+	log.Printf("[MIC] capture stopped frames=%d dropped=%d", frameIdx, s.dropped.Load())
+}
+
+func (eng *Engine) sendLoop(s *session) {
+	defer close(s.senderDone)
+	first := true
+	for frame := range s.audioCh {
+		state := sami.FrameStateMiddle
+		if first {
+			state = sami.FrameStateFirst
+			first = false
+		}
+		if err := eng.client.SendOpusFrame(frame.data, state, frame.ts); err != nil {
+			if errors.Is(err, asr.ErrSendQueueFull) {
+				s.dropped.Add(1)
+				continue
+			}
+			if s.ctx.Err() == nil {
+				log.Printf("[SEND] error: %v", err)
+			}
+		}
+	}
+}
+
+func (eng *Engine) listenLoop(s *session) {
+	defer close(s.listenerDone)
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case r, ok := <-eng.client.Results():
+			if !ok {
+				return
+			}
+			switch r.Type {
+			case asr.RespInterimResult:
+				if r.Text == "" {
+					continue
+				}
+				eng.mu.Lock()
+				if eng.sess == s {
+					eng.lastText = r.Text
+				}
+				eng.mu.Unlock()
+				eng.app.SetOverlayText(r.Text)
+			case asr.RespFinalResult:
+				if r.Text == "" {
+					continue
+				}
+				eng.mu.Lock()
+				if eng.sess == s {
+					eng.lastText = r.Text
+				}
+				eng.mu.Unlock()
+				eng.app.SetOverlayText(r.Text)
+			case asr.RespError:
+				log.Printf("[ERR] %s", r.Error)
+				eng.app.SetOverlayStatus("连接异常", tray.OverlayError)
+			}
+		}
+	}
+}
+
+func (eng *Engine) finishSession(s *session) {
+	if s == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[PANIC] finishSession: %v", r)
+			eng.mu.Lock()
+			if eng.sess == s {
+				eng.sess = nil
+				eng.state = stateIdle
+			}
+			eng.mu.Unlock()
+			eng.app.ResetRecording()
+			eng.app.HideOverlay()
+		}
+	}()
+
+	// 停止采集和监听，并等待最后几帧全部发送完
+	s.cancel()
+	if s.listenerDone != nil {
+		<-s.listenerDone
+	}
+	if s.captureDone != nil {
+		<-s.captureDone
+	}
+	if s.senderDone != nil {
+		<-s.senderDone
+	}
+
+	var result string
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	res, err := eng.client.FinishSession(ctx)
+	cancel()
+	if err != nil {
+		log.Printf("[FINISH] error: %v", err)
+	}
+	if res != "" {
+		result = res
+		log.Printf("[FINISH] result %d chars", len([]rune(res)))
+	}
+
+	eng.mu.Lock()
+	text := eng.lastText
+	target := eng.targetHwnd
+	eng.mu.Unlock()
+	if result == "" {
+		result = text
+	}
+
+	delay := 1600 * time.Millisecond
+	if result != "" {
+		if target != 0 && tray.GetForegroundWindow() != target {
+			if cerr := tray.CopyToClipboard(result); cerr == nil {
+				eng.app.UpdateOverlay("窗口已切换", "结果已复制到剪贴板", tray.OverlayWarning)
+			} else {
+				eng.app.UpdateOverlay("输入失败", "无法写入剪贴板", tray.OverlayError)
+			}
+		} else if serr := tray.SendText(result); serr != nil {
+			if cerr := tray.CopyToClipboard(result); cerr == nil {
+				eng.app.UpdateOverlay("无法粘贴", "结果已复制到剪贴板", tray.OverlayWarning)
+			} else {
+				eng.app.UpdateOverlay("输入失败", "请检查目标窗口权限", tray.OverlayError)
+			}
+		} else {
+			eng.app.SetLastResult(result)
+			eng.app.UpdateOverlay("已输入", result, tray.OverlaySuccess)
+			delay = 800 * time.Millisecond
+		}
+	} else if err != nil {
+		eng.app.UpdateOverlay("识别失败", "请检查网络后重试", tray.OverlayError)
+	} else {
+		eng.app.UpdateOverlay("未识别到语音", "请靠近麦克风重试", tray.OverlayWarning)
+	}
+
+	eng.mu.Lock()
+	if eng.sess == s {
+		eng.sess = nil
+		eng.state = stateIdle
+	}
+	gen := eng.gen
+	eng.mu.Unlock()
+	eng.app.ResetRecording()
+	eng.scheduleHide(gen, delay)
+}
+
+func (eng *Engine) scheduleHide(gen uint64, delay time.Duration) {
+	go func() {
+		time.Sleep(delay)
+		eng.mu.Lock()
+		if eng.state == stateIdle && eng.gen == gen {
+			eng.app.HideOverlay()
+		}
+		eng.mu.Unlock()
+	}()
 }

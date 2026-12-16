@@ -1,29 +1,32 @@
 // Package sami implements the SAMI protobuf-like wire format used by DoubaoIME ASR.
 //
 // Field mapping (AsrRequest):
-//   2: token/appKey (string)
-//   3: service_name (string, always "ASR")
-//   5: method_name (string: StartTask/StartSession/FinishSession/TaskRequest)
-//   6: payload (string JSON)
-//   7: audio_data (bytes, Opus-encoded)
-//   8: request_id (string UUID)
-//   9: frame_state (varint enum: 1=FIRST, 3=MIDDLE, 9=LAST)
+//
+//	2: token/appKey (string)
+//	3: service_name (string, always "ASR")
+//	5: method_name (string: StartTask/StartSession/FinishSession/TaskRequest)
+//	6: payload (string JSON)
+//	7: audio_data (bytes, Opus-encoded)
+//	8: request_id (string UUID)
+//	9: frame_state (varint enum: 1=FIRST, 3=MIDDLE, 9=LAST)
 //
 // Field mapping (AsrResponse):
-//   1: request_id (string)
-//   2: task_id (string)
-//   3: service_name (string)
-//   4: message_type (string: TaskStarted, SessionStarted, etc.)
-//   5: status_code (varint)
-//   6: status_message (string)
-//   7: result_json (string JSON)
-//   9: unknown (varint)
+//
+//	1: request_id (string)
+//	2: task_id (string)
+//	3: service_name (string)
+//	4: message_type (string: TaskStarted, SessionStarted, etc.)
+//	5: status_code (varint)
+//	6: status_message (string)
+//	7: result_json (string JSON)
+//	9: unknown (varint)
 package sami
 
 import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"unicode/utf8"
 )
 
@@ -88,13 +91,17 @@ func EncodeStartSession(appKey, requestID string, sessionJSON []byte) []byte {
 }
 
 func EncodeTaskRequest(requestID string, timestampMS int64, frameState int, audioData []byte) []byte {
-	meta := fmt.Sprintf(`{"extra":{},"timestamp_ms":%d}`, timestampMS)
-	var b []byte
-	b = appendBytes(b, 3, []byte("ASR"))
-	b = appendBytes(b, 5, []byte("TaskRequest"))
-	b = appendBytes(b, 6, []byte(meta))
+	var metaBuf [64]byte
+	meta := append(metaBuf[:0], `{"extra":{},"timestamp_ms":`...)
+	meta = strconv.AppendInt(meta, timestampMS, 10)
+	meta = append(meta, '}')
+
+	b := make([]byte, 0, len(audioData)+160)
+	b = appendString(b, 3, "ASR")
+	b = appendString(b, 5, "TaskRequest")
+	b = appendBytes(b, 6, meta)
 	b = appendBytes(b, 7, audioData)
-	b = appendBytes(b, 8, []byte(requestID))
+	b = appendString(b, 8, requestID)
 	b = appendVarintField(b, 9, uint64(frameState))
 	return b
 }
@@ -118,28 +125,52 @@ func Decode(data []byte) (*Frame, error) {
 		s := rf.Text
 		switch rf.Number {
 		case 1:
-			if s != "" { f.RequestID = s }
+			if s != "" {
+				f.RequestID = s
+			}
 		case 2:
 			if s != "" {
-				if len(rf.Bytes) < 20 { f.AppKey = s } else { f.TaskID = s }
+				if len(rf.Bytes) < 20 {
+					f.AppKey = s
+				} else {
+					f.TaskID = s
+				}
 			}
 		case 3:
-			if s != "" { f.Service = s }
+			if s != "" {
+				f.Service = s
+			}
 		case 4:
-			if s != "" { f.Event = s }
+			if s != "" {
+				f.Event = s
+			}
 		case 5:
-			if s != "" { f.Event = s }
+			if s != "" {
+				f.Event = s
+			}
 		case 6:
-			if looksJSON(s) { f.PayloadJSON = s } else if s != "" { f.StatusText = s }
+			if looksJSON(s) {
+				f.PayloadJSON = s
+			} else if s != "" {
+				f.StatusText = s
+			}
 		case 7:
-			if looksJSON(s) { f.PayloadJSON = s } else {
+			if looksJSON(s) {
+				f.PayloadJSON = s
+			} else {
 				f.AudioLen = len(rf.Bytes)
-				if len(rf.Bytes) > 0 { f.AudioPrefix = hexPrefix(rf.Bytes, 16) }
+				if len(rf.Bytes) > 0 {
+					f.AudioPrefix = hexPrefix(rf.Bytes, 16)
+				}
 			}
 		case 8:
-			if s != "" { f.RequestID = s }
+			if s != "" {
+				f.RequestID = s
+			}
 		case 9:
-			if rf.Wire == WireVarint { f.FrameState = rf.Varint }
+			if rf.Wire == WireVarint {
+				f.FrameState = rf.Varint
+			}
 		}
 	}
 	return f, nil
@@ -149,7 +180,9 @@ func decodeRaw(data []byte) ([]RawField, error) {
 	var out []RawField
 	for i := 0; i < len(data); {
 		key, n, ok := readVarint(data[i:])
-		if !ok { return out, errors.New("bad key varint") }
+		if !ok {
+			return out, errors.New("bad key varint")
+		}
 		i += n
 		num := int(key >> 3)
 		wt := WireType(key & 7)
@@ -157,24 +190,42 @@ func decodeRaw(data []byte) ([]RawField, error) {
 		switch wt {
 		case WireVarint:
 			v, n, ok := readVarint(data[i:])
-			if !ok { return out, errors.New("bad varint value") }
-			i += n; rf.Varint = v
+			if !ok {
+				return out, errors.New("bad varint value")
+			}
+			i += n
+			rf.Varint = v
 		case WireBytes:
 			ln, n, ok := readVarint(data[i:])
-			if !ok { return out, errors.New("bad length varint") }
+			if !ok {
+				return out, errors.New("bad length varint")
+			}
 			i += n
-			if ln > uint64(len(data)-i) { return out, fmt.Errorf("length %d exceeds remaining %d", ln, len(data)-i) }
+			if ln > uint64(len(data)-i) {
+				return out, fmt.Errorf("length %d exceeds remaining %d", ln, len(data)-i)
+			}
 			rf.Bytes = append([]byte(nil), data[i:i+int(ln)]...)
-			i += int(ln); rf.Len = int(ln)
-			if isUTF8Text(rf.Bytes) { rf.Text = string(rf.Bytes) } else { rf.Hex = hexPrefix(rf.Bytes, 64) }
+			i += int(ln)
+			rf.Len = int(ln)
+			if isUTF8Text(rf.Bytes) {
+				rf.Text = string(rf.Bytes)
+			} else {
+				rf.Hex = hexPrefix(rf.Bytes, 64)
+			}
 		case WireFixed64:
-			if len(data)-i < 8 { return out, errors.New("truncated fixed64") }
+			if len(data)-i < 8 {
+				return out, errors.New("truncated fixed64")
+			}
 			rf.Bytes = append([]byte(nil), data[i:i+8]...)
-			rf.Hex = hex.EncodeToString(rf.Bytes); i += 8
+			rf.Hex = hex.EncodeToString(rf.Bytes)
+			i += 8
 		case WireFixed32:
-			if len(data)-i < 4 { return out, errors.New("truncated fixed32") }
+			if len(data)-i < 4 {
+				return out, errors.New("truncated fixed32")
+			}
 			rf.Bytes = append([]byte(nil), data[i:i+4]...)
-			rf.Hex = hex.EncodeToString(rf.Bytes); i += 4
+			rf.Hex = hex.EncodeToString(rf.Bytes)
+			i += 4
 		default:
 			return out, fmt.Errorf("unsupported wire type %d at field %d", wt, num)
 		}
@@ -189,13 +240,22 @@ func appendBytes(dst []byte, field int, v []byte) []byte {
 	return append(dst, v...)
 }
 
+func appendString(dst []byte, field int, v string) []byte {
+	dst = appendVarint(dst, uint64(field<<3|int(WireBytes)))
+	dst = appendVarint(dst, uint64(len(v)))
+	return append(dst, v...)
+}
+
 func appendVarintField(dst []byte, field int, v uint64) []byte {
 	dst = appendVarint(dst, uint64(field<<3|int(WireVarint)))
 	return appendVarint(dst, v)
 }
 
 func appendVarint(dst []byte, v uint64) []byte {
-	for v >= 0x80 { dst = append(dst, byte(v)|0x80); v >>= 7 }
+	for v >= 0x80 {
+		dst = append(dst, byte(v)|0x80)
+		v >>= 7
+	}
 	return append(dst, byte(v))
 }
 
@@ -203,30 +263,42 @@ func readVarint(b []byte) (uint64, int, bool) {
 	var x uint64
 	for s, i := uint(0), 0; i < len(b) && i < 10; i, s = i+1, s+7 {
 		c := b[i]
-		if c < 0x80 { return x | uint64(c)<<s, i + 1, true }
+		if c < 0x80 {
+			return x | uint64(c)<<s, i + 1, true
+		}
 		x |= uint64(c&0x7f) << s
 	}
 	return 0, 0, false
 }
 
 func looksJSON(s string) bool {
-	if s == "" { return false }
+	if s == "" {
+		return false
+	}
 	for _, c := range s {
-		if c == ' ' || c == '\n' || c == '\t' || c == '\r' { continue }
+		if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+			continue
+		}
 		return c == '{' || c == '['
 	}
 	return false
 }
 
 func isUTF8Text(b []byte) bool {
-	if !utf8.Valid(b) { return false }
+	if !utf8.Valid(b) {
+		return false
+	}
 	for _, c := range b {
-		if c < 0x20 && c != '\n' && c != '\r' && c != '\t' { return false }
+		if c < 0x20 && c != '\n' && c != '\r' && c != '\t' {
+			return false
+		}
 	}
 	return true
 }
 
 func hexPrefix(b []byte, n int) string {
-	if len(b) > n { b = b[:n] }
+	if len(b) > n {
+		b = b[:n]
+	}
 	return hex.EncodeToString(b)
 }

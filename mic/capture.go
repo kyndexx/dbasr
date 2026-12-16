@@ -1,6 +1,8 @@
-﻿package mic
+package mic
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -10,7 +12,7 @@ import (
 )
 
 var (
-	winmm = syscall.NewLazyDLL("winmm.dll")
+	winmm                     = syscall.NewLazyDLL("winmm.dll")
 	procWaveInOpen            = winmm.NewProc("waveInOpen")
 	procWaveInClose           = winmm.NewProc("waveInClose")
 	procWaveInPrepareHeader   = winmm.NewProc("waveInPrepareHeader")
@@ -18,25 +20,27 @@ var (
 	procWaveInAddBuffer       = winmm.NewProc("waveInAddBuffer")
 	procWaveInStart           = winmm.NewProc("waveInStart")
 	procWaveInStop            = winmm.NewProc("waveInStop")
-	procWaveInReset            = winmm.NewProc("waveInReset")
+	procWaveInReset           = winmm.NewProc("waveInReset")
 
-	kernel32          = syscall.NewLazyDLL("kernel32.dll")
-	procCreateEvent   = kernel32.NewProc("CreateEventW")
-	procResetEvent    = kernel32.NewProc("ResetEvent")
-	procSetEvent      = kernel32.NewProc("SetEvent")
+	kernel32                = syscall.NewLazyDLL("kernel32.dll")
+	procCreateEvent         = kernel32.NewProc("CreateEventW")
+	procResetEvent          = kernel32.NewProc("ResetEvent")
+	procSetEvent            = kernel32.NewProc("SetEvent")
 	procWaitForSingleObject = kernel32.NewProc("WaitForSingleObject")
-	procCloseHandle   = kernel32.NewProc("CloseHandle")
+	procCloseHandle         = kernel32.NewProc("CloseHandle")
 )
 
 const (
-	WAVE_FORMAT_PCM = 1
-	CALLBACK_EVENT  = 0x00050000
+	WAVE_FORMAT_PCM  = 1
+	CALLBACK_EVENT   = 0x00050000
 	MMSYSERR_NOERROR = 0
-	WHDR_DONE       = 0x00000001
-	WAVE_MAPPER     = ^uintptr(0)
-	INFINITE        = 0xFFFFFFFF
-	WAIT_OBJECT_0   = 0
-	WAIT_TIMEOUT    = 0x00000102
+	WHDR_DONE        = 0x00000001
+	WAVE_MAPPER      = ^uintptr(0)
+	INFINITE         = 0xFFFFFFFF
+	WAIT_OBJECT_0    = 0
+	WAIT_TIMEOUT     = 0x00000102
+
+	numBuffers = 8 // 8 × 20ms = 160ms 采集缓冲，抵御调度抖动
 )
 
 type WaveFormatEx struct {
@@ -50,14 +54,14 @@ type WaveFormatEx struct {
 }
 
 type WaveHdr struct {
-	lpData         uintptr
-	dwBufferLength uint32
+	lpData          uintptr
+	dwBufferLength  uint32
 	dwBytesRecorded uint32
-	dwUser         uintptr
-	dwFlags        uint32
-	dwLoops        uint32
-	lpNext         uintptr
-	reserved       uintptr
+	dwUser          uintptr
+	dwFlags         uint32
+	dwLoops         uint32
+	lpNext          uintptr
+	reserved        uintptr
 }
 
 type Capture struct {
@@ -67,15 +71,19 @@ type Capture struct {
 	frameBytes    int
 	numBufs       int
 
-	event   syscall.Handle
-	waveIn  uintptr
-	headers []WaveHdr
-	bufs    [][]byte // Keep GC from collecting buffer memory
+	event  syscall.Handle
+	waveIn uintptr
 
-	dataCh  chan []byte
-	closeCh chan struct{}
-	closed  atomic.Bool
-	wg      sync.WaitGroup
+	headers   []WaveHdr
+	bufs      [][]byte
+	prepared  []bool
+	bufActive []bool
+
+	dataCh    chan []byte
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	closed    atomic.Bool
+	wg        sync.WaitGroup
 }
 
 func NewCapture(sampleRate, channels, frameDurationMs int) *Capture {
@@ -85,9 +93,12 @@ func NewCapture(sampleRate, channels, frameDurationMs int) *Capture {
 		channels:      channels,
 		frameDuration: frameDurationMs,
 		frameBytes:    frameBytes,
-		numBufs:       4,
-		headers:       make([]WaveHdr, 4),
-		dataCh:        make(chan []byte, 100),
+		numBufs:       numBuffers,
+		headers:       make([]WaveHdr, numBuffers),
+		bufs:          make([][]byte, numBuffers),
+		prepared:      make([]bool, numBuffers),
+		bufActive:     make([]bool, numBuffers),
+		dataCh:        make(chan []byte, 128),
 		closeCh:       make(chan struct{}),
 	}
 }
@@ -102,11 +113,11 @@ func (c *Capture) Start() error {
 	c.event = syscall.Handle(ev)
 
 	wf := WaveFormatEx{
-		wFormatTag:      WAVE_FORMAT_PCM,
-		nChannels:       uint16(c.channels),
-		nSamplesPerSec:  uint32(c.sampleRate),
-		wBitsPerSample:  16,
-		nBlockAlign:     uint16(c.channels * 2),
+		wFormatTag:     WAVE_FORMAT_PCM,
+		nChannels:      uint16(c.channels),
+		nSamplesPerSec: uint32(c.sampleRate),
+		wBitsPerSample: 16,
+		nBlockAlign:    uint16(c.channels * 2),
 	}
 	wf.nAvgBytesPerSec = wf.nSamplesPerSec * uint32(wf.nBlockAlign)
 
@@ -119,37 +130,65 @@ func (c *Capture) Start() error {
 		CALLBACK_EVENT,
 	)
 	if ret != MMSYSERR_NOERROR {
+		procCloseHandle.Call(uintptr(c.event))
+		c.event = 0
 		return fmt.Errorf("waveInOpen: err=%d", ret)
 	}
 
 	for i := 0; i < c.numBufs; i++ {
 		buf := make([]byte, c.frameBytes)
-		c.bufs = append(c.bufs, buf)
+		c.bufs[i] = buf
 
 		hdr := &c.headers[i]
 		hdr.lpData = uintptr(unsafe.Pointer(&buf[0]))
 		hdr.dwBufferLength = uint32(c.frameBytes)
 		hdr.dwFlags = 0
+		hdr.dwBytesRecorded = 0
 
 		ret, _, _ = procWaveInPrepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{}))
 		if ret != MMSYSERR_NOERROR {
+			c.cleanupStart()
 			return fmt.Errorf("waveInPrepareHeader[%d]: %d", i, ret)
 		}
+		c.prepared[i] = true
 
 		ret, _, _ = procWaveInAddBuffer.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{}))
 		if ret != MMSYSERR_NOERROR {
+			c.cleanupStart()
 			return fmt.Errorf("waveInAddBuffer[%d]: %d", i, ret)
 		}
+		c.bufActive[i] = true
 	}
 
 	ret, _, _ = procWaveInStart.Call(c.waveIn)
 	if ret != MMSYSERR_NOERROR {
+		c.cleanupStart()
 		return fmt.Errorf("waveInStart: %d", ret)
 	}
 
 	c.wg.Add(1)
 	go c.processLoop()
 	return nil
+}
+
+func (c *Capture) cleanupStart() {
+	if c.waveIn != 0 {
+		procWaveInReset.Call(c.waveIn)
+		procWaveInStop.Call(c.waveIn)
+		for i := range c.headers {
+			if c.prepared[i] {
+				procWaveInUnprepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(&c.headers[i])), unsafe.Sizeof(WaveHdr{}))
+				c.prepared[i] = false
+			}
+			c.bufActive[i] = false
+		}
+		procWaveInClose.Call(c.waveIn)
+		c.waveIn = 0
+	}
+	if c.event != 0 {
+		procCloseHandle.Call(uintptr(c.event))
+		c.event = 0
+	}
 }
 
 func (c *Capture) processLoop() {
@@ -177,28 +216,30 @@ func (c *Capture) processLoop() {
 			if n > c.frameBytes {
 				n = c.frameBytes
 			}
+			buf := c.bufs[idx]
 			data := make([]byte, n)
-			src := (*[1 << 20]byte)(unsafe.Pointer(hdr.lpData))[:n:n]
-			copy(data, src)
+			copy(data, buf[:n])
 
 			select {
 			case c.dataCh <- data:
 			default:
+				// 消费端落后太多时丢弃新帧，避免无限堆积延迟
 			}
 
-			// Re-queue: unprepare, reallocate, reprepare, requeue
+			// 复用同一块 waveIn 缓冲，仅重置 header 后重新入队
 			procWaveInUnprepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{}))
-
-			// Allocate new buffer (old one is kept alive by c.bufs)
-			buf := make([]byte, c.frameBytes)
-			c.bufs[idx] = buf
-			hdr.lpData = uintptr(unsafe.Pointer(&buf[0]))
-			hdr.dwBufferLength = uint32(c.frameBytes)
+			c.bufActive[idx] = false
 			hdr.dwFlags = 0
 			hdr.dwBytesRecorded = 0
+			hdr.dwBufferLength = uint32(c.frameBytes)
+			hdr.lpData = uintptr(unsafe.Pointer(&buf[0]))
 
-			procWaveInPrepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{}))
-			procWaveInAddBuffer.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{}))
+			if ret, _, _ := procWaveInPrepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{})); ret == MMSYSERR_NOERROR {
+				c.bufActive[idx] = true
+				if ret, _, _ = procWaveInAddBuffer.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{})); ret != MMSYSERR_NOERROR {
+					c.bufActive[idx] = false
+				}
+			}
 		}
 
 		idx = (idx + 1) % c.numBufs
@@ -206,41 +247,49 @@ func (c *Capture) processLoop() {
 }
 
 func (c *Capture) Close() {
-	select {
-	case <-c.closeCh:
-		return
-	default:
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
 		close(c.closeCh)
-	}
+		if c.event != 0 {
+			procSetEvent.Call(uintptr(c.event))
+		}
+		c.wg.Wait()
 
-	procSetEvent.Call(uintptr(c.event))
-	c.wg.Wait()
+		if c.waveIn != 0 {
+			procWaveInReset.Call(c.waveIn)
+			procWaveInStop.Call(c.waveIn)
+			for i := range c.headers {
+				if c.prepared[i] {
+					procWaveInUnprepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(&c.headers[i])), unsafe.Sizeof(WaveHdr{}))
+					c.prepared[i] = false
+				}
+				c.bufActive[i] = false
+			}
+			procWaveInClose.Call(c.waveIn)
+			c.waveIn = 0
+		}
 
-	procWaveInReset.Call(c.waveIn)
-	procWaveInStop.Call(c.waveIn)
-	procWaveInClose.Call(c.waveIn)
+		if c.event != 0 {
+			procCloseHandle.Call(uintptr(c.event))
+			c.event = 0
+		}
 
-	if c.event != 0 {
-		procCloseHandle.Call(uintptr(c.event))
-	}
-
-	close(c.dataCh)
+		close(c.dataCh)
+	})
 }
 
-func SimpleCaptureRecord(sampleRate, channels, frameDurationMs, durationSec int, onFrame func([]byte) error) error {
+// CaptureRecord 持续采集麦克风 PCM，直到 ctx 取消或回调返回错误。
+func CaptureRecord(ctx context.Context, sampleRate, channels, frameDurationMs int, onFrame func([]byte) error) error {
 	c := NewCapture(sampleRate, channels, frameDurationMs)
 	if err := c.Start(); err != nil {
 		return fmt.Errorf("start capture: %w", err)
 	}
 	defer c.Close()
 
-	timer := time.NewTimer(time.Duration(durationSec) * time.Second)
-	defer timer.Stop()
-
 	for {
 		select {
-		case <-timer.C:
-			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		case data, ok := <-c.DataCh():
 			if !ok {
 				return nil
@@ -250,4 +299,15 @@ func SimpleCaptureRecord(sampleRate, channels, frameDurationMs, durationSec int,
 			}
 		}
 	}
+}
+
+// SimpleCaptureRecord 保留旧接口：按固定时长采集。
+func SimpleCaptureRecord(sampleRate, channels, frameDurationMs, durationSec int, onFrame func([]byte) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(durationSec)*time.Second)
+	defer cancel()
+	err := CaptureRecord(ctx, sampleRate, channels, frameDurationMs, onFrame)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	return err
 }

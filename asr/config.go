@@ -7,22 +7,22 @@ import (
 )
 
 type Config struct {
-	URL                string
-	AID                string
-	DeviceID           string
-	InstallID          string
-	Token              string
-	SampleRate         int
-	Channels           int
-	FrameDurationMs    int
-	EnablePunctuation  bool
-	AppName            string
-	DeviceBrand        string
-	DeviceModel        string
-	OSVersion          string
-	Channel            string
-	ConnectTimeout     int
-	RecvTimeout        int
+	URL               string
+	AID               string
+	DeviceID          string
+	InstallID         string
+	Token             string
+	SampleRate        int
+	Channels          int
+	FrameDurationMs   int
+	EnablePunctuation bool
+	AppName           string
+	DeviceBrand       string
+	DeviceModel       string
+	OSVersion         string
+	Channel           string
+	ConnectTimeout    int
+	RecvTimeout       int
 }
 
 func DefaultConfig() *Config {
@@ -77,7 +77,7 @@ func (c *Config) WsURL() string {
 		if !first {
 			q += "&"
 		}
-				q += url.QueryEscape(k) + "=" + url.QueryEscape(params[k])
+		q += url.QueryEscape(k) + "=" + url.QueryEscape(params[k])
 		first = false
 	}
 	return c.URL + q
@@ -94,22 +94,22 @@ func (c *Config) Headers() map[string]string {
 }
 
 func (c *Config) SessionConfigJSON() string {
-		extra := map[string]interface{}{
-		"app_name":                       c.AppName,
-		"app_version":                    "1.3.11",
-		"cell_compress_rate":             8,
-		"device_brand":                   c.DeviceBrand,
-		"device_model":                   c.DeviceModel,
-		"did":                            c.DeviceID,
-		"disable_user_words":             false,
-		"enable_asr_threepass":           true,
-		"enable_asr_twopass":             true,
-		"enable_print_chinese":           false,
-		"end_smooth_window_ms":           800,
-		"finish_wait_offline_time":       1000,
-		"input_mode":                     "tool",
+	extra := map[string]interface{}{
+		"app_name":                             c.AppName,
+		"app_version":                          "1.3.11",
+		"cell_compress_rate":                   8,
+		"device_brand":                         c.DeviceBrand,
+		"device_model":                         c.DeviceModel,
+		"did":                                  c.DeviceID,
+		"disable_user_words":                   false,
+		"enable_asr_threepass":                 true,
+		"enable_asr_twopass":                   true,
+		"enable_print_chinese":                 false,
+		"end_smooth_window_ms":                 800,
+		"finish_wait_offline_time":             1000,
+		"input_mode":                           "tool",
 		"join_user_experience_improve_program": false,
-		"max_wait_switch_offline_time":    1000,
+		"max_wait_switch_offline_time":         1000,
 		"network_change": map[string]interface{}{
 			"switch_network_ping_timeout":      2000,
 			"switch_network_quality_threshold": 4,
@@ -142,4 +142,3 @@ func (c *Config) SessionConfigJSON() string {
 	b, _ := json.Marshal(session)
 	return string(b)
 }
-
