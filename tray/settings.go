@@ -33,7 +33,13 @@ const (
 	settingsHitClickThrough
 	settingsHitLocked
 	settingsHitResetPos
+	settingsHitDictMicRow
+	settingsHitSubAudioRow
+	settingsHitBack
 )
+
+// settingsHitSubItemBase 以上的命中值表示设备子页列表项：settingsHitSubItemBase + 索引。
+const settingsHitSubItemBase = 1000
 
 const (
 	settingsStatusNeutral = iota
@@ -49,6 +55,12 @@ const (
 	settingsTMELeave     = 0x0002
 	settingsVKEscape     = 0x1B
 	settingsVKReturn     = 0x0D
+	settingsVKNavUp      = 0x26
+	settingsVKNavDown    = 0x28
+	settingsVKNavHome    = 0x24
+	settingsVKNavEnd     = 0x23
+	settingsVKNavPrior   = 0x21
+	settingsVKNavNext    = 0x22
 	settingsIDCArrow     = 32512
 	settingsIDCHand      = 32649
 	settingsMBOK         = 0x00000000
@@ -88,11 +100,13 @@ const (
 	settingsWMSetCursor     = 0x0020
 	settingsWMNCHitTest     = 0x0084
 	settingsWMKeyDown       = 0x0100
+	settingsWMChar          = 0x0102
 	settingsWMSysKeyDown    = 0x0104
 	settingsWMSysChar       = 0x0106
 	settingsWMMouseMove     = 0x0200
 	settingsWMLButtonDown   = 0x0201
 	settingsWMLButtonUp     = 0x0202
+	settingsWMMouseWheel    = 0x020A
 	settingsWMCaptureChange = 0x0215
 	settingsWMMouseLeave    = 0x02A3
 	settingsWMDPICHanged    = 0x02E0
@@ -255,12 +269,15 @@ type settingsLayout struct {
 	divider2Y     int32
 	langLbl       settingsRECT
 	langNote      settingsRECT
-	subInput      settingsRECT
 	divider3Y     int32
+	audioTitle    settingsRECT
+	dictMicRow    settingsRECT
+	subAudioRow   settingsRECT
+	divider4Y     int32
 	autoLbl       settingsRECT
 	autoDesc      settingsRECT
 	autoToggle    settingsRECT
-	divider4Y     int32
+	divider5Y     int32
 	status        settingsRECT
 	doneBtn       settingsRECT
 	escHint       settingsRECT
@@ -298,6 +315,8 @@ type settingsState struct {
 	brKnobOnHover    uintptr
 	brSuccess        uintptr
 	brError          uintptr
+	brSelected       uintptr
+	brScrollThumb    uintptr
 	brushes          []uintptr
 
 	penBorder uintptr
@@ -318,6 +337,7 @@ type settingsState struct {
 	recordingSub bool
 	subCfg       store.SubtitleConfig
 	subInputName string
+	dictMicName  string
 	autoEnabled  bool
 	hover        int
 	pressed      int
@@ -325,6 +345,17 @@ type settingsState struct {
 	captured     bool
 	status       string
 	statusLevel  int
+
+	// 设置窗口内当前页面与设备子页状态（仅 UI 线程访问）
+	page             int
+	audioItems       []settingsAudioOption
+	audioCurrentIdx  int
+	audioCurrentName string
+	audioSelected    int
+	audioScroll      int
+	audioDevicesErr  error
+	subStatus        string
+	subStatusLevel   int
 }
 
 func settingsScale(dpi int, v int32) int32 {
@@ -352,7 +383,7 @@ func (s *settingsState) stepperLayout(x, y, colW int32) settingsStepperLayout {
 
 func (s *settingsState) layout() settingsLayout {
 	w := s.scale(520)
-	h := s.scale(568)
+	h := s.scale(664)
 	pad := s.scale(24)
 	contentW := w - 2*pad
 	colGap := s.scale(12)
@@ -360,50 +391,57 @@ func (s *settingsState) layout() settingsLayout {
 	leftX := pad
 	rightX := pad + colW + colGap
 
-	titleTop := s.scale(16)
+	titleTop := s.scale(14)
 	titleH := s.scale(28)
 	closeSize := s.scale(32)
-	closeTop := s.scale(14)
+	closeTop := s.scale(12)
 
-	hkLblTop := s.scale(50)
+	hkLblTop := s.scale(48)
 	hkLblH := s.scale(18)
-	hkTop := s.scale(68)
-	hkH := s.scale(44)
-	hintTop := s.scale(118)
+	hkTop := s.scale(66)
+	hkH := s.scale(42)
+	hintTop := s.scale(114)
 	hintH := s.scale(16)
-	divider1Y := s.scale(140)
+	divider1Y := s.scale(136)
 
-	subTitleTop := s.scale(150)
+	subTitleTop := s.scale(146)
 	subTitleH := s.scale(18)
-	row1Y := s.scale(172)
-	row2Y := s.scale(206)
-	toggleTop := s.scale(244)
+	row1Y := s.scale(166)
+	row2Y := s.scale(198)
+	toggleTop := s.scale(234)
 	toggleRowH := s.scale(30)
 	toggleW := s.scale(44)
 	toggleH := s.scale(24)
 	toggleY := toggleTop + (toggleRowH-toggleH)/2
-	posTop := s.scale(280)
+	posTop := s.scale(268)
 	posH := s.scale(28)
 	resetW := s.scale(132)
-	divider2Y := s.scale(318)
+	divider2Y := s.scale(306)
 
-	langLblTop := s.scale(328)
+	langLblTop := s.scale(316)
 	langLblH := s.scale(18)
-	langNoteTop := s.scale(348)
+	langNoteTop := s.scale(336)
 	langNoteH := s.scale(38)
-	divider3Y := s.scale(396)
+	divider3Y := s.scale(384)
 
-	autoTop := s.scale(408)
+	audioTitleTop := s.scale(394)
+	audioTitleH := s.scale(18)
+	audioRowH := s.scale(40)
+	dictMicRowTop := s.scale(418)
+	subAudioRowTop := dictMicRowTop + audioRowH + s.scale(6)
+	divider4Y := s.scale(514)
+
+	autoTop := s.scale(524)
 	autoToggleW := s.scale(52)
 	autoToggleH := s.scale(28)
-	autoToggleTop := s.scale(414)
-	divider4Y := s.scale(460)
+	autoToggleTop := s.scale(526)
+	divider5Y := s.scale(570)
 
-	statusTop := s.scale(470)
+	statusTop := s.scale(576)
 	statusH := s.scale(24)
 	doneW := s.scale(96)
 	doneH := s.scale(38)
-	doneTop := s.scale(508)
+	doneTop := s.scale(606)
 
 	return settingsLayout{
 		w:             w,
@@ -430,12 +468,15 @@ func (s *settingsState) layout() settingsLayout {
 		divider2Y:     divider2Y,
 		langLbl:       settingsRECT{Left: pad, Top: langLblTop, Right: w - pad, Bottom: langLblTop + langLblH},
 		langNote:      settingsRECT{Left: pad, Top: langNoteTop, Right: w - pad, Bottom: langNoteTop + langNoteH},
-		subInput:      settingsRECT{Left: pad, Top: langNoteTop + s.scale(20), Right: w - pad, Bottom: langNoteTop + langNoteH},
 		divider3Y:     divider3Y,
-		autoLbl:       settingsRECT{Left: pad, Top: autoTop, Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(22)},
-		autoDesc:      settingsRECT{Left: pad, Top: autoTop + s.scale(20), Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(42)},
-		autoToggle:    settingsRECT{Left: w - pad - autoToggleW, Top: autoToggleTop, Right: w - pad, Bottom: autoToggleTop + autoToggleH},
+		audioTitle:    settingsRECT{Left: pad, Top: audioTitleTop, Right: w - pad, Bottom: audioTitleTop + audioTitleH},
+		dictMicRow:    settingsRECT{Left: pad, Top: dictMicRowTop, Right: w - pad, Bottom: dictMicRowTop + audioRowH},
+		subAudioRow:   settingsRECT{Left: pad, Top: subAudioRowTop, Right: w - pad, Bottom: subAudioRowTop + audioRowH},
 		divider4Y:     divider4Y,
+		autoLbl:       settingsRECT{Left: pad, Top: autoTop, Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(20)},
+		autoDesc:      settingsRECT{Left: pad, Top: autoTop + s.scale(20), Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(38)},
+		autoToggle:    settingsRECT{Left: w - pad - autoToggleW, Top: autoToggleTop, Right: w - pad, Bottom: autoToggleTop + autoToggleH},
+		divider5Y:     divider5Y,
 		status:        settingsRECT{Left: pad, Top: statusTop, Right: w - pad, Bottom: statusTop + statusH},
 		doneBtn:       settingsRECT{Left: w - pad - doneW, Top: doneTop, Right: w - pad, Bottom: doneTop + doneH},
 		escHint:       settingsRECT{Left: pad, Top: doneTop, Right: w - pad - doneW - s.scale(8), Bottom: doneTop + doneH},
@@ -550,6 +591,8 @@ func (s *settingsState) initPalette() {
 	s.brKnobOnHover = s.addBrush(settingsRGB(255, 255, 255))
 	s.brSuccess = s.addBrush(settingsRGB(61, 220, 151)) // #3DDC97
 	s.brError = s.addBrush(settingsRGB(255, 107, 107))  // #FF6B6B
+	s.brSelected = s.addBrush(settingsRGB(47, 44, 82))  // #2F2C52
+	s.brScrollThumb = s.addBrush(settingsRGB(88, 98, 128))
 }
 
 func (s *settingsState) deletePens() {
@@ -682,9 +725,19 @@ func (s *settingsState) cleanup() {
 	s.nullPen = 0
 	s.recording = false
 	s.recordingSub = false
-	s.pressed = 0
+	s.pressed = settingsHitNone
 	s.captured = false
 	s.tracking = false
+	s.page = settingsPageMain
+	s.hover = settingsHitNone
+	s.audioItems = nil
+	s.audioCurrentIdx = -1
+	s.audioCurrentName = ""
+	s.audioSelected = 0
+	s.audioScroll = 0
+	s.audioDevicesErr = nil
+	s.subStatus = ""
+	s.subStatusLevel = settingsStatusNeutral
 }
 
 func settingsRoundRect(hdc uintptr, r settingsRECT, radius int32, brush, pen uintptr) {
@@ -855,6 +908,71 @@ func (s *settingsState) drawStepper(hdc uintptr, st settingsStepperLayout, label
 	s.drawStepButton(hdc, st.plus, "+", plusHit, textColor)
 }
 
+func (s *settingsState) drawCloseButton(hdc uintptr, r settingsRECT, mutedColor uintptr) {
+	closeFill := s.brBg
+	closeText := mutedColor
+	if s.pressed == settingsHitClose {
+		closeFill = s.brSurfacePressed
+		closeText = settingsRGB(255, 255, 255)
+	} else if s.hover == settingsHitClose {
+		closeFill = s.brCloseHover
+		closeText = settingsRGB(255, 255, 255)
+	}
+	settingsRoundRect(hdc, r, s.scale(8), closeFill, s.nullPen)
+	settingsDrawText(hdc, s.fontBodyBold, closeText, "×", r,
+		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+}
+
+func (s *settingsState) drawAudioSelectRow(hdc uintptr, r settingsRECT, label, value string, hitID int, textColor, valueColor, mutedColor uintptr) {
+	fill := s.brSurface
+	pen := s.penBorder
+	if s.pressed == hitID {
+		fill = s.brSurfacePressed
+		pen = s.penAccent
+	} else if s.hover == hitID {
+		fill = s.brSurfaceHover
+		pen = s.penAccent
+	}
+	settingsRoundRect(hdc, r, s.scale(10), fill, pen)
+
+	labelW := s.scale(92)
+	labelRect := settingsRECT{
+		Left:   r.Left + s.scale(14),
+		Top:    r.Top,
+		Right:  r.Left + s.scale(14) + labelW,
+		Bottom: r.Bottom,
+	}
+	settingsDrawText(hdc, s.fontBody, textColor, label, labelRect,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+
+	chevW := s.scale(18)
+	valRight := r.Right - s.scale(10) - chevW - s.scale(4)
+	valRect := settingsRECT{
+		Left:   labelRect.Right + s.scale(8),
+		Top:    r.Top,
+		Right:  valRight,
+		Bottom: r.Bottom,
+	}
+	if strings.TrimSpace(value) == "" {
+		value = "未设置"
+	}
+	settingsDrawText(hdc, s.fontBodyBold, valueColor, value, valRect,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+
+	chevColor := mutedColor
+	if s.hover == hitID || s.pressed == hitID {
+		chevColor = settingsRGB(180, 166, 255)
+	}
+	chevRect := settingsRECT{
+		Left:   valRight + s.scale(2),
+		Top:    r.Top,
+		Right:  r.Right - s.scale(8),
+		Bottom: r.Bottom,
+	}
+	settingsDrawText(hdc, s.fontBodyBold, chevColor, "›", chevRect,
+		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+}
+
 func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 	w := rc.Right - rc.Left
 	h := rc.Bottom - rc.Top
@@ -878,6 +996,11 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 	}
 	settingsFillRectBrush(hdc, settingsRECT{Left: 0, Top: 0, Right: w, Bottom: accentH}, s.brAccent)
 
+	if s.page != settingsPageMain {
+		s.paintAudioPageContent(hdc, w, h)
+		return
+	}
+
 	textColor := settingsRGB(238, 240, 247)
 	mutedColor := settingsRGB(154, 163, 186)
 	sectionColor := settingsRGB(176, 184, 205)
@@ -887,18 +1010,7 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
 
 	// Close button
-	closeFill := s.brBg
-	closeText := mutedColor
-	if s.pressed == settingsHitClose {
-		closeFill = s.brSurfacePressed
-		closeText = settingsRGB(255, 255, 255)
-	} else if s.hover == settingsHitClose {
-		closeFill = s.brCloseHover
-		closeText = settingsRGB(255, 255, 255)
-	}
-	settingsRoundRect(hdc, lay.closeBtn, s.scale(8), closeFill, s.nullPen)
-	settingsDrawText(hdc, s.fontBodyBold, closeText, "×", lay.closeBtn,
-		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	s.drawCloseButton(hdc, lay.closeBtn, mutedColor)
 
 	// Hotkeys section (dictation + subtitle)
 	settingsDrawText(hdc, s.fontSection, sectionColor, "听写快捷键", lay.dictHotkeyLbl,
@@ -961,14 +1073,25 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 	settingsDrawText(hdc, s.fontSmall, settingsRGB(176, 184, 205),
 		"自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等",
 		lay.langNote, settingsDTLeft|settingsDTWordBreak|settingsDTNoPrefix)
+
+	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider3Y, Right: w - s.scale(24), Bottom: lay.divider3Y + divH}, s.brDivider)
+
+	// Audio input section
+	settingsDrawText(hdc, s.fontBodyBold, textColor, "音频输入", lay.audioTitle,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	dictMicText := s.dictMicName
+	if strings.TrimSpace(dictMicText) == "" {
+		dictMicText = "系统默认（自动选择）"
+	}
 	subInputText := s.subInputName
 	if strings.TrimSpace(subInputText) == "" {
 		subInputText = "系统声音（默认）"
 	}
-	settingsDrawText(hdc, s.fontSmall, mutedColor, "字幕输入："+subInputText, lay.subInput,
-		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	audioValueColor := settingsRGB(196, 202, 220)
+	s.drawAudioSelectRow(hdc, lay.dictMicRow, "听写麦克风", dictMicText, settingsHitDictMicRow, textColor, audioValueColor, mutedColor)
+	s.drawAudioSelectRow(hdc, lay.subAudioRow, "字幕输入", subInputText, settingsHitSubAudioRow, textColor, audioValueColor, mutedColor)
 
-	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider3Y, Right: w - s.scale(24), Bottom: lay.divider3Y + divH}, s.brDivider)
+	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider4Y, Right: w - s.scale(24), Bottom: lay.divider4Y + divH}, s.brDivider)
 
 	// Autostart section
 	settingsDrawText(hdc, s.fontBodyBold, textColor, "开机启动", lay.autoLbl,
@@ -977,7 +1100,7 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
 	s.drawToggle(hdc, lay.autoToggle, s.autoEnabled, settingsHitToggle)
 
-	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider4Y, Right: w - s.scale(24), Bottom: lay.divider4Y + divH}, s.brDivider)
+	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider5Y, Right: w - s.scale(24), Bottom: lay.divider5Y + divH}, s.brDivider)
 
 	// Status / feedback line
 	statusText := s.status
@@ -1011,6 +1134,9 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 // ---- Input handling ----
 
 func (s *settingsState) hitTest(x, y int32) int {
+	if s.page != settingsPageMain {
+		return s.audioHitTest(x, y)
+	}
 	lay := s.layout()
 	switch {
 	case settingsContains(lay.closeBtn, x, y):
@@ -1041,6 +1167,10 @@ func (s *settingsState) hitTest(x, y int32) int {
 		return settingsHitLocked
 	case settingsContains(lay.posResetBtn, x, y):
 		return settingsHitResetPos
+	case settingsContains(lay.dictMicRow, x, y):
+		return settingsHitDictMicRow
+	case settingsContains(lay.subAudioRow, x, y):
+		return settingsHitSubAudioRow
 	case settingsContains(lay.autoToggle, x, y):
 		return settingsHitToggle
 	case settingsContains(lay.doneBtn, x, y):
@@ -1140,9 +1270,25 @@ func (s *settingsState) handleButton(id int) {
 		}, "已恢复默认位置")
 	case settingsHitToggle:
 		s.toggleAutostart()
+	case settingsHitDictMicRow:
+		s.openAudioPage(settingsPageDictMic)
+	case settingsHitSubAudioRow:
+		s.openAudioPage(settingsPageSubtitleAudio)
+	case settingsHitBack:
+		if s.page != settingsPageMain {
+			s.returnToMainPage("", settingsStatusNeutral)
+		}
 	case settingsHitClose, settingsHitDone:
 		if s.hwnd != 0 {
 			procSettingsDestroyWindow.Call(s.hwnd)
+		}
+	default:
+		if s.page != settingsPageMain && id >= settingsHitSubItemBase {
+			idx := id - settingsHitSubItemBase
+			if idx >= 0 && idx < len(s.audioItems) {
+				s.audioSelected = idx
+				s.audioApplySelected()
+			}
 		}
 	}
 }
@@ -1532,15 +1678,17 @@ func newSettingsState(a *App) *settingsState {
 		subCfg = a.subtitleConfig()
 	}
 	s := &settingsState{
-		app:          a,
-		dpi:          dpi,
-		subCfg:       subCfg,
-		subInputName: subtitleAudioInputName(),
-		statusLevel:  settingsStatusNeutral,
+		app:             a,
+		dpi:             dpi,
+		subCfg:          subCfg,
+		page:            settingsPageMain,
+		statusLevel:     settingsStatusNeutral,
+		audioCurrentIdx: -1,
 	}
 	s.initPalette()
 	s.createFonts()
 	s.createPens()
+	s.refreshAudioInputs()
 	arrow, _, _ := procSettingsLoadCursorW.Call(0, uintptr(settingsIDCArrow))
 	s.cursorArrow = arrow
 	hand, _, _ := procSettingsLoadCursorW.Call(0, uintptr(settingsIDCHand))
@@ -1698,6 +1846,13 @@ func settingsWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		x, y := settingsPointFromLParam(lParam)
 		pt := settingsPOINT{X: x, Y: y}
 		procSettingsScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+		if s.page != settingsPageMain {
+			alay := s.audioLayout()
+			if pt.Y >= 0 && pt.Y < s.scale(58) && !settingsContains(alay.closeBtn, pt.X, pt.Y) && !settingsContains(alay.backBtn, pt.X, pt.Y) {
+				return settingsHTCaption
+			}
+			return settingsHTClient
+		}
 		lay := s.layout()
 		if pt.Y >= 0 && pt.Y < s.scale(58) && !settingsContains(lay.closeBtn, pt.X, pt.Y) {
 			return settingsHTCaption
@@ -1779,7 +1934,20 @@ func settingsWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		procSettingsInvalidateRect.Call(hwnd, 0, 0)
 		return 0
 
+	case settingsWMMouseWheel:
+		if s.page != settingsPageMain {
+			delta := int32(int16(uint16((wParam >> 16) & 0xffff)))
+			s.handleAudioWheel(delta)
+			return 0
+		}
+
 	case settingsWMKeyDown, settingsWMSysKeyDown:
+		if s.page != settingsPageMain {
+			if s.handleAudioPageKey(uintptr(wParam), lParam) {
+				return 0
+			}
+			break
+		}
 		if s.recording || s.recordingSub {
 			s.handleKey(uintptr(wParam), lParam)
 			return 0
@@ -1789,8 +1957,13 @@ func settingsWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 
+	case settingsWMChar:
+		if s.page != settingsPageMain || s.recording || s.recordingSub {
+			return 0
+		}
+
 	case settingsWMSysChar:
-		if s.recording || s.recordingSub {
+		if s.page != settingsPageMain || s.recording || s.recordingSub {
 			return 0
 		}
 

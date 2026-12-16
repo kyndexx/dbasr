@@ -29,18 +29,19 @@ Auxiliary development commands live under `cmd/` (`asr_client`, `decode_frames`,
 ## Build, Test, and Development Commands
 
 ```powershell
-# Build (pure Go, no CGO required)
-set CGO_ENABLED=0
-go build -o doubaoime.exe ./cmd/tray/...
+# Build (pure Go, no CGO required, single GUI exe with embedded resources)
+$env:CGO_ENABLED = "0"
+go build -trimpath -ldflags "-H=windowsgui -s -w" -o doubaoime.exe ./cmd/tray/...
 
 # Run
 .\doubaoime.exe
 
-# Vet
+# Test & vet
+go test ./...
 go vet ./...
 ```
 
-There is no test suite yet. All commands assume you are working from the repository root.
+All commands assume you are working from the repository root.
 
 ## Coding Style & Naming Conventions
 
@@ -53,11 +54,32 @@ There is no test suite yet. All commands assume you are working from the reposit
 
 ## Testing Guidelines
 
-No test files exist at this time. When adding tests:
+Tests exist for `asr`, `device`, `mic`, `opusenc`, `sami`, `store`, and `cmd/tray`. When adding tests:
 
 - Place them alongside the source file they test (`foo_test.go` next to `foo.go`).
 - Use Go's built-in `testing` package and the table-driven test pattern.
+- Registry tests must use temporary subkeys/variables and clean up; never touch real user config.
 - Run with `go test ./...`.
+
+## Multi-Agent Workflow & Review Rules
+
+This repository is developed by an orchestrating agent that splits work across parallel subagents and reviews/integrates the result:
+
+1. **Research first when behavior is unknown.** For upstream protocol/interface questions, use a read-only research subagent (outside-repo probes allowed) before writing implementation code. Record confirmed facts vs. speculation.
+2. **Disjoint file ownership per subagent.** Define exact file/directory boundaries in each brief so parallel agents never edit the same file. Shared interfaces/APIs must be specified in the brief (function names, signatures, defaults) so agents can code against the contract; transient compile failures before all pieces land are acceptable and resolved by the orchestrator.
+3. **Implement + self-test in each subagent.** Subagents must run focused `go build`/`go test`, avoid touching unrelated packages, and leave no temporary files inside the repository.
+4. **Orchestrator reviews and integrates.** The orchestrator inspects diffs, verifies API wiring between agents, runs `gofmt -w .`, `go build ./...`, `go test ./...`, rebuilds the single GUI `doubaoime.exe`, and commits/pushes with a concise conventional message.
+5. **Real end-to-end verification, not just compile.** Run the built exe from a fresh directory with only the exe, test hotkeys/subtitle/mic/registry behavior, capture overlay screenshots when UI changes, and confirm zero runtime files are generated. Use `DOUBAOIME_DEBUG=1` (log at `%TEMP%\doubaoime-debug.log`) for diagnostics.
+6. **Clean up every temporary artifact.** All test harnesses, WAVs, screenshots, unpacked files, downloaded APKs and scripts live outside the repo (e.g. `%TEMP%\opencode\...`) and must be deleted before finishing. Remove repo leftovers such as `*.log`, `reg.json`, `config.json`, `_tmp_*.wav`, `doubaoime.exe~`; restore or delete temporary registry test values/keys (`HKCU\Software\DoubaoIME`, Run key test values). Leave `git status` clean except intended changes.
+7. **Runtime zero-file contract.** The app must remain a single self-contained exe: no `config.json`/`reg.json`/log/`opus.dll` generated at runtime; credentials and settings live in `HKCU\Software\DoubaoIME`; embedded `opus.dll` is loaded from memory; logging is discarded unless `DOUBAOIME_DEBUG=1` (then only `%TEMP%\doubaoime-debug.log`).
+
+### Known Upstream ASR Facts
+
+- WebSocket endpoint `wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws`; auth uses fixed app key `OrnqKvSSrs` (current settings `asr_config.app_key` is only a default and fails routing).
+- One WebSocket connection accepts only one Task; rotate/reconnect for new sessions.
+- `results[0]` is the cumulative session transcript and may be revised mid-session; never treat intermediate results as append-only increments or concatenate `results[1..]` (duplicate tracks).
+- Language support is a single auto-detect bilingual model: Chinese (incl. some dialect accents) + English + mixed Chinese/English; there is no language mode/parameter, and Japanese/Korean etc. are unsupported. The ASR session has no English→Chinese translation option (translation is a separate official text tool/backend).
+- Long live-subtitle sessions: rotate around every ~60s or 160–300 chars (hard max 120s), `FinishSession` with ~3s timeout, replay last ~2s after reconnect with text overlap dedupe.
 
 ## Commit & Pull Request Guidelines
 

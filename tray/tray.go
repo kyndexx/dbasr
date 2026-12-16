@@ -975,10 +975,8 @@ func (a *App) showTrayMenu() {
 		menuToggle         = 5
 		menuCopyLast       = 6
 		menuSettings       = 7
-		menuMicrophone     = 8
-		menuSubtitleAudio  = 9
-		menuStatus         = 10
-		menuExit           = 11
+		menuStatus         = 8
+		menuExit           = 9
 	)
 	a.mu.Lock()
 	subActive := a.subtitleActive
@@ -1003,8 +1001,6 @@ func (a *App) showTrayMenu() {
 	appendMenuString(menu, MF_STRING, menuCopyLast, "复制上次结果")
 	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	appendMenuString(menu, MF_STRING, menuSettings, "设置…")
-	appendMenuString(menu, MF_STRING, menuMicrophone, "麦克风输入…")
-	appendMenuString(menu, MF_STRING, menuSubtitleAudio, "字幕输入设备…")
 	appendMenuString(menu, MF_STRING, menuStatus, "状态/关于")
 	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	appendMenuString(menu, MF_STRING, menuExit, "退出")
@@ -1049,10 +1045,6 @@ func (a *App) showTrayMenu() {
 		}
 	case menuSettings:
 		a.showSettingsDialog()
-	case menuMicrophone:
-		a.showMicSettingsDialog()
-	case menuSubtitleAudio:
-		a.showSubtitleAudioDialog()
 	case menuStatus:
 		a.showStatusDialog()
 	case menuExit:
