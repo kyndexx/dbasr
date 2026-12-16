@@ -299,7 +299,7 @@ func TestSubtitleHandleResultOnlyUsesOptimizedResults(t *testing.T) {
 }
 
 func TestStopSubtitleUIHidesAndPreservesFullText(t *testing.T) {
-	full := strings.Repeat("字幕内容", 120) // 480 runes，正文应截断到尾部 400
+	full := strings.Repeat("字幕内容", 600) // 2400 runes，正文应截断到尾部 subtitleTailRunes
 	var calls []string
 	var gotLevel float64
 	var gotFull string

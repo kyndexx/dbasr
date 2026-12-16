@@ -26,8 +26,9 @@ const (
 	subtitleStatusInitError      = "初始化失败"
 	subtitleStatusSystemFallback = "系统无声音，已切麦克风"
 
-	// 悬浮窗正文只渲染最近一小段，完整文本另行同步给托盘“复制全部字幕”。
-	subtitleTailRunes = 400
+	// 悬浮窗正文只渲染最近一小段（最多 10 行字幕 + 换行/滚动缓冲），
+	// 完整文本另行同步给托盘“复制全部字幕”。
+	subtitleTailRunes = 2000
 
 	// 轮换/重连后回退发送的历史帧数（每帧 20ms，100 帧 = 2 秒），
 	// 配合跨段文本前后缀重叠去重，避免切点丢字或重复。
@@ -505,12 +506,17 @@ func (r *subtitleRun) initTranslation() {
 		log.Printf("[SUB][TRANS] load config failed: %v", err)
 		return
 	}
+	opts := defaultSubtitleTranslateOptions()
+	if cfg.Lines >= store.SubtitleMinLines && cfg.Lines <= store.SubtitleMaxLines {
+		// 翻译活跃窗口 = 当前显示行数 + 1 行进入缓冲，避免 10 行模式下可见旧行不翻译。
+		opts.activeLines = cfg.Lines + 1
+	}
 	tr := newSubtitleTranslationIfEnabled(
 		r.stopCtx,
 		cfg.TranslateToChinese,
 		subtitleNewTranslateClient,
 		r.onTranslationUpdate,
-		defaultSubtitleTranslateOptions(),
+		opts,
 	)
 	if tr == nil {
 		return
@@ -651,7 +657,7 @@ func (r *subtitleRun) applyOptimizedSegmentResult(text string) {
 	r.mu.Lock()
 	full := r.text.setSegment(text)
 	if r.translator != nil {
-		r.translator.Update(full)
+		r.translator.UpdateOptimized(full)
 	}
 	r.mu.Unlock()
 	r.refreshDisplay()
@@ -664,7 +670,7 @@ func (r *subtitleRun) commitSegment(override string) string {
 	r.mu.Lock()
 	full := r.text.commitSegment(override)
 	if r.translator != nil {
-		r.translator.Update(full)
+		r.translator.UpdateOptimized(full)
 	}
 	r.mu.Unlock()
 	r.refreshDisplay()

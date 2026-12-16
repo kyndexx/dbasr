@@ -14,8 +14,8 @@ const (
 	SubtitleDefaultFontSize = 17
 
 	SubtitleMinLines     = 1
-	SubtitleMaxLines     = 3
-	SubtitleDefaultLines = 3
+	SubtitleMaxLines     = 10
+	SubtitleDefaultLines = 4
 
 	SubtitleMinOpacity     = 35
 	SubtitleMaxOpacity     = 90
@@ -41,8 +41,8 @@ const (
 	valueSubtitleTranslateToChinese = "SubtitleTranslateToChinese"
 
 	valueSubtitleConfigVersion = "SubtitleConfigVersion"
-	// 版本 2：默认字幕行数由 2 行调整为 3 行，用于迁移旧默认值 2。
-	subtitleConfigVersion = "2"
+	// 版本 3：默认字幕行数由 3 行调整为 4 行、上限提升到 10 行，用于迁移旧默认值。
+	subtitleConfigVersion = "3"
 )
 
 // SubtitleConfig 保存实时字幕悬浮窗的快捷键、外观与位置设置。
@@ -195,12 +195,17 @@ func LoadSubtitleConfig() (SubtitleConfig, error) {
 	if v, ok := read(valueSubtitleTranslateToChinese); ok {
 		cfg.TranslateToChinese = parseSubtitleBool(v, cfg.TranslateToChinese)
 	}
-	// 旧版本保存的默认 2 行迁移为新的默认 3 行；已保存版本号的显式 2 行设置保留。
+	// 行数默认值迁移：旧版无版本号的默认 2 行、版本 2 的默认 3 行迁移为新默认 4 行；
+	// 已显式保存的 2 行等用户设置保留，已保存版本 3 的配置不再迁移。
 	version := ""
 	if v, ok := read(valueSubtitleConfigVersion); ok {
 		version = strings.TrimSpace(v)
 	}
-	if version == "" && cfg.Lines == 2 {
+	if version == "" {
+		if cfg.Lines == 2 {
+			cfg.Lines = SubtitleDefaultLines
+		}
+	} else if v, err := strconv.Atoi(version); err == nil && v < 3 && cfg.Lines == 3 {
 		cfg.Lines = SubtitleDefaultLines
 	}
 	return cfg, nil

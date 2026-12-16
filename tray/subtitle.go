@@ -349,6 +349,15 @@ func truncateSubtitleTail(text string, lines int, textW int32, fontSize, dpi int
 	if lines < 1 {
 		lines = 1
 	}
+	// 字幕正文按句分行：先保留最近 lines+2 个换行行（可见行 + 滚动/折行缓冲），
+	// 避免按字符数估算在半角英文等文本下误删可见行。
+	if strings.Contains(text, "\n") {
+		parts := strings.Split(text, "\n")
+		if keep := lines + 2; len(parts) > keep {
+			parts = parts[len(parts)-keep:]
+			text = strings.Join(parts, "\n")
+		}
+	}
 	u := float64(dpi) / 96.0
 	if u <= 0 {
 		u = 1
@@ -361,12 +370,14 @@ func truncateSubtitleTail(text string, lines int, textW int32, fontSize, dpi int
 	if charsPerLine < 6 {
 		charsPerLine = 6
 	}
-	limit := charsPerLine * (lines + 2)
+	// 单行过长/无换行时仍按尾部字符上限截断，防止文字 mask 过大；
+	// 按 2 倍余量兼容半角英文宽度，最多保留 2000 字符。
+	limit := charsPerLine * (lines + 2) * 2
 	if limit < 160 {
 		limit = 160
 	}
-	if limit > 600 {
-		limit = 600
+	if limit > 2000 {
+		limit = 2000
 	}
 	if utf8.RuneCountInString(text) <= limit {
 		return text

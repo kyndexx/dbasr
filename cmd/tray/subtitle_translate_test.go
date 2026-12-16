@@ -507,6 +507,7 @@ func TestSubtitleTranslatePrunesScrolledOutSentences(t *testing.T) {
 		t.Fatalf("line count = %d, want %d", lineCount, len(sentences))
 	}
 	wantCache := map[string]string{
+		"Two.":   "译:Two.",
 		"Three.": "译:Three.",
 		"Four.":  "译:Four.",
 		"Five.":  "译:Five.",
@@ -578,7 +579,7 @@ func TestSubtitleTranslatePrunesFailuresForScrolledOutSentences(t *testing.T) {
 
 	var source string
 	var wantLines []string
-	for _, sentence := range []string{"Good one.", "Good two.", "Good three.", "Good four."} {
+	for _, sentence := range []string{"Good one.", "Good two.", "Good three.", "Good four.", "Good five."} {
 		if source != "" {
 			source += " "
 		}
@@ -604,6 +605,85 @@ func TestSubtitleTranslatePrunesFailuresForScrolledOutSentences(t *testing.T) {
 		t.Fatalf("cache entries = %d, want %d active lines", cacheLen, subtitleTranslateActiveLines)
 	}
 	assertNoTranslateCall(t, client.calls, 60*time.Millisecond)
+}
+
+func TestSubtitleTranslateUpdateOptimizedImmediateWithoutContext(t *testing.T) {
+	mapping := map[string]string{
+		"hello world":       "你好世界",
+		"Hello world.":      "你好，世界。",
+		"This is a test.":   "这是一个测试。",
+		"Another sentence.": "另一个句子。",
+	}
+	client := newRecordingTranslateClient(mappingTranslateHandler(mapping))
+	tr := newSubtitleTranslation(context.Background(), client, nil, subtitleTranslateOptions{
+		debounce:    5 * time.Second, // 优化整句应立即翻译，不受防抖时间影响
+		timeout:     time.Second,
+		retryBase:   20 * time.Millisecond,
+		retryMax:    40 * time.Millisecond,
+		maxAttempts: 3,
+	})
+	defer tr.Close()
+
+	// 即使优化结果末尾没有标点，也立即发送翻译；text_list 只包含当前句子。
+	if got := tr.UpdateOptimized("hello world"); got != "hello world" {
+		t.Fatalf("initial display = %q", got)
+	}
+	if texts := waitTranslateCall(t, client.calls); !reflect.DeepEqual(texts, []string{"hello world"}) {
+		t.Fatalf("immediate optimized request = %v, want [hello world]", texts)
+	}
+	waitTranslateDisplay(t, tr, "你好世界")
+
+	// 追加新句：大小写/标点修订的前句复用缓存译文，只发送新句，不带前句上下文。
+	tr.UpdateOptimized("Hello world. This is a test.")
+	if got := tr.Display(); got != "你好世界\nThis is a test." {
+		t.Fatalf("display while new sentence translates = %q", got)
+	}
+	if texts := waitTranslateCall(t, client.calls); !reflect.DeepEqual(texts, []string{"This is a test."}) {
+		t.Fatalf("second request = %v, want only new sentence [This is a test.]", texts)
+	}
+	waitTranslateDisplay(t, tr, "你好世界\n这是一个测试。")
+
+	// 再追加一句：缓存命中句子不重发，请求仍只含新增句子自身。
+	tr.UpdateOptimized("Hello, world. This is a test. Another sentence.")
+	if texts := waitTranslateCall(t, client.calls); !reflect.DeepEqual(texts, []string{"Another sentence."}) {
+		t.Fatalf("third request = %v, want only [Another sentence.]", texts)
+	}
+	waitTranslateDisplay(t, tr, "你好世界\n这是一个测试。\n另一个句子。")
+	assertNoTranslateCall(t, client.calls, 50*time.Millisecond)
+}
+
+func TestSubtitleTranslateUpdateOptimizedTenVisibleLines(t *testing.T) {
+	client := newRecordingTranslateClient(nil)
+	tr := newSubtitleTranslation(context.Background(), client, nil, subtitleTranslateOptions{
+		timeout:     time.Second,
+		retryBase:   20 * time.Millisecond,
+		retryMax:    40 * time.Millisecond,
+		maxAttempts: 3,
+		activeLines: 11, // 10 行显示 + 1 行进入缓冲
+	})
+	defer tr.Close()
+
+	sentences := make([]string, 10)
+	for i := range sentences {
+		sentences[i] = "Sentence " + string(rune('A'+i)) + "."
+	}
+	source := strings.Join(sentences, " ")
+	tr.UpdateOptimized(source)
+	if texts := waitTranslateCall(t, client.calls); !reflect.DeepEqual(texts, sentences) {
+		t.Fatalf("10-line request = %v, want all 10 visible sentences", texts)
+	}
+	want := make([]string, len(sentences))
+	for i, s := range sentences {
+		want[i] = "译:" + s
+	}
+	waitTranslateDisplay(t, tr, strings.Join(want, "\n"))
+
+	tr.mu.Lock()
+	cacheLen := len(tr.cache)
+	tr.mu.Unlock()
+	if cacheLen != 10 {
+		t.Fatalf("active cache entries = %d, want 10", cacheLen)
+	}
 }
 
 func TestSubtitleTranslateDiscardsStaleResponseAndKeepsSingleInFlight(t *testing.T) {

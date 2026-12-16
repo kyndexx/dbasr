@@ -30,7 +30,7 @@ func TestSubtitleDefaultsWhenMissing(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("LoadSubtitleConfig() = %+v, want %+v", got, want)
 	}
-	if want.Hotkey != "Ctrl+Alt+H" || want.FontSize != 17 || want.Lines != 3 ||
+	if want.Hotkey != "Ctrl+Alt+H" || want.FontSize != 17 || want.Lines != 4 ||
 		want.Opacity != 50 || want.Width != 540 || want.ClickThrough || want.Locked || want.HasCustomPos ||
 		want.TranslateToChinese {
 		t.Fatalf("unexpected defaults: %+v", want)
@@ -141,7 +141,7 @@ func TestSubtitleInvalidValuesFallbackDefaults(t *testing.T) {
 	raw := map[string]string{
 		valueSubtitleHotkey:             "   ",
 		valueSubtitleFontSize:           "abc",
-		valueSubtitleLines:              "9",
+		valueSubtitleLines:              "11",
 		valueSubtitleOpacity:            "0",
 		valueSubtitleWidth:              "-5",
 		valueSubtitleClickThrough:       "maybe",
@@ -318,5 +318,71 @@ func TestSubtitleExplicitTwoLinesPersistsAfterVersionSave(t *testing.T) {
 	}
 	if got.Lines != 2 {
 		t.Fatalf("explicit 2 lines was overwritten: %+v", got)
+	}
+}
+
+func TestSubtitleLinesDefaultMigrationAndMaxTen(t *testing.T) {
+	withTestRegistry(t)
+	t.Chdir(t.TempDir())
+
+	// 版本 2 保存的旧默认 3 行迁移为新的默认 4 行。
+	hKey, err := createKey()
+	if err != nil {
+		t.Fatalf("createKey: %v", err)
+	}
+	if err := setString(hKey, valueSubtitleLines, "3"); err != nil {
+		procRegCloseKey.Call(hKey)
+		t.Fatalf("setString lines: %v", err)
+	}
+	if err := setString(hKey, valueSubtitleConfigVersion, "2"); err != nil {
+		procRegCloseKey.Call(hKey)
+		t.Fatalf("setString version: %v", err)
+	}
+	procRegCloseKey.Call(hKey)
+
+	got, err := LoadSubtitleConfig()
+	if err != nil {
+		t.Fatalf("LoadSubtitleConfig: %v", err)
+	}
+	if got.Lines != 4 {
+		t.Fatalf("version 2 default 3 lines migrated to %d, want 4", got.Lines)
+	}
+
+	// 版本 2 显式保存的 2 行保留。
+	hKey, err = createKey()
+	if err != nil {
+		t.Fatalf("createKey: %v", err)
+	}
+	if err := setString(hKey, valueSubtitleLines, "2"); err != nil {
+		procRegCloseKey.Call(hKey)
+		t.Fatalf("setString lines: %v", err)
+	}
+	if err := setString(hKey, valueSubtitleConfigVersion, "2"); err != nil {
+		procRegCloseKey.Call(hKey)
+		t.Fatalf("setString version: %v", err)
+	}
+	procRegCloseKey.Call(hKey)
+	got, err = LoadSubtitleConfig()
+	if err != nil {
+		t.Fatalf("LoadSubtitleConfig explicit 2: %v", err)
+	}
+	if got.Lines != 2 {
+		t.Fatalf("explicit 2 lines under version 2 = %d, want 2", got.Lines)
+	}
+
+	// 版本 3 保存的显式 3 行不再被迁移，10 行上限可正常读写。
+	for _, lines := range []int{3, SubtitleMaxLines} {
+		cfg := DefaultSubtitleConfig()
+		cfg.Lines = lines
+		if err := SaveSubtitleConfig(cfg); err != nil {
+			t.Fatalf("SaveSubtitleConfig(%d): %v", lines, err)
+		}
+		got, err := LoadSubtitleConfig()
+		if err != nil {
+			t.Fatalf("LoadSubtitleConfig(%d): %v", lines, err)
+		}
+		if got.Lines != lines {
+			t.Fatalf("saved lines %d loaded as %d", lines, got.Lines)
+		}
 	}
 }

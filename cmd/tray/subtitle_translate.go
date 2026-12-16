@@ -18,9 +18,10 @@ const (
 	subtitleTranslateRetryMax    = 4 * time.Second
 	subtitleTranslateMaxAttempts = 4
 
-	// 活跃窗口只保留最近 4 行（悬浮窗默认显示 3 行 + 1 行进入缓冲），
-	// 只有窗口内的句子才会被调度翻译，滚出窗口的缓存/失败状态会被清理。
-	subtitleTranslateActiveLines = 4
+	// 默认活跃窗口保留最近 5 行（默认显示 4 行 + 1 行进入缓冲）；
+	// 运行时按字幕设置行数 + 1 调整，只有窗口内的句子会被调度翻译，
+	// 滚出窗口的缓存/失败状态会被清理。
+	subtitleTranslateActiveLines = 5
 
 	// 中文字符占非空白字符比例低于该阈值且包含非中文文字时才翻译。
 	subtitleChineseRatioThreshold = 0.15
@@ -44,6 +45,9 @@ type subtitleTranslateOptions struct {
 	retryBase   time.Duration
 	retryMax    time.Duration
 	maxAttempts int
+	// activeLines 为参与翻译调度与缓存清理的最近字幕行数；
+	// 0 表示使用默认值（默认显示行数 + 1）。
+	activeLines int
 }
 
 func defaultSubtitleTranslateOptions() subtitleTranslateOptions {
@@ -53,6 +57,7 @@ func defaultSubtitleTranslateOptions() subtitleTranslateOptions {
 		retryBase:   subtitleTranslateRetryBase,
 		retryMax:    subtitleTranslateRetryMax,
 		maxAttempts: subtitleTranslateMaxAttempts,
+		activeLines: subtitleTranslateActiveLines,
 	}
 }
 
@@ -60,6 +65,9 @@ func normalizeSubtitleTranslateOptions(o subtitleTranslateOptions) subtitleTrans
 	d := defaultSubtitleTranslateOptions()
 	if o.debounce <= 0 {
 		o.debounce = d.debounce
+	}
+	if o.activeLines <= 0 {
+		o.activeLines = d.activeLines
 	}
 	if o.timeout <= 0 {
 		o.timeout = d.timeout
@@ -312,10 +320,11 @@ type subtitleDisplayLine struct {
 
 // subtitleTranslation 在独立 goroutine 中异步调度字幕翻译：
 //   - 不阻塞 ASR 主循环，同一时间最多 1 个 in-flight 请求；
-//   - 已完成句子立即翻译并批量发送，未完成尾部等待防抖稳定；
+//   - 优化结果（UpdateOptimized）中的句子全部视为完整句，立即调度翻译、不做尾部防抖；
+//   - 每句只发送自身原文，不附带历史上下文；已缓存句子不重复发送；
 //   - 一行一句显示，按行记录保留完整显示历史；
 //   - 按源片段精确缓存译文，ASR 修订/尾部增长时复用旧行译文 fallback，不闪回英文；
-//   - 只调度/缓存最近 subtitleTranslateActiveLines 行，滚出窗口的句子不再重复翻译；
+//   - 只调度/缓存最近 activeLines 行（显示行数 + 1），滚出窗口的句子不再重复翻译；
 //   - 失败/空译文保留原文 fallback，按退避安静重试，最多 maxAttempts 次。
 type subtitleTranslation struct {
 	client   subtitleTranslatorClient
@@ -326,6 +335,7 @@ type subtitleTranslation struct {
 	retryBase   time.Duration
 	retryMax    time.Duration
 	maxAttempts int
+	activeLines int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -359,6 +369,7 @@ func newSubtitleTranslation(parent context.Context, client subtitleTranslatorCli
 		retryBase:   opts.retryBase,
 		retryMax:    opts.retryMax,
 		maxAttempts: opts.maxAttempts,
+		activeLines: opts.activeLines,
 		ctx:         ctx,
 		cancel:      cancel,
 		cache:       make(map[string]string),
@@ -390,9 +401,7 @@ func (t *subtitleTranslation) wakeWorker() {
 	}
 }
 
-// Update 更新当前完整源文本，立即返回可显示的文本（一行一句，已缓存译文 + 未翻译/修订行旧译文 fallback），
-// 并唤醒后台 worker 调度新的翻译请求。该方法不做任何网络 I/O。
-func (t *subtitleTranslation) Update(source string) string {
+func (t *subtitleTranslation) update(source string, optimized bool) string {
 	t.mu.Lock()
 	changed := source != t.source
 	if changed {
@@ -400,6 +409,12 @@ func (t *subtitleTranslation) Update(source string) string {
 		t.version++
 		t.updatedAt = time.Now()
 		t.syncLinesLocked()
+		if optimized {
+			// 服务端优化结果已是完整整句（即使末尾没有标点），无需等待防抖。
+			for i := range t.lines {
+				t.lines[i].complete = true
+			}
+		}
 		t.pruneInactiveLocked()
 	}
 	display := t.renderLocked()
@@ -409,6 +424,18 @@ func (t *subtitleTranslation) Update(source string) string {
 		t.wakeWorker()
 	}
 	return display
+}
+
+// Update 更新流式/通用源文本（未完成尾部按 debounce 等待稳定），
+// 立即返回可显示的文本并唤醒后台 worker 调度新的翻译请求。该方法不做任何网络 I/O。
+func (t *subtitleTranslation) Update(source string) string {
+	return t.update(source, false)
+}
+
+// UpdateOptimized 更新服务端优化后的累计源文本：所有句子视为完整句，
+// 立即发送未翻译句子（不带历史上下文）请求翻译，不做尾部防抖。该方法不做任何网络 I/O。
+func (t *subtitleTranslation) UpdateOptimized(source string) string {
+	return t.update(source, true)
 }
 
 // Display 返回当前行记录对应的最新可显示文本（译文优先，未翻译/失败段落退回原文）。
@@ -594,10 +621,10 @@ func (t *subtitleTranslation) renderLocked() string {
 }
 
 func (t *subtitleTranslation) activeLineStartLocked() int {
-	if len(t.lines) <= subtitleTranslateActiveLines {
+	if len(t.lines) <= t.activeLines {
 		return 0
 	}
-	return len(t.lines) - subtitleTranslateActiveLines
+	return len(t.lines) - t.activeLines
 }
 
 func (t *subtitleTranslation) activeLineSourceSetLocked() map[string]bool {
