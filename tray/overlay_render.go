@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"online_asr_go/store"
 )
 
 // GDI+ 扁平 API（仅用于矢量抗锯齿文字渲染，全部参数均为整数/指针，避免浮点参数寄存器问题）
@@ -207,28 +209,35 @@ type BITMAPINFO struct {
 // —— 布局与缓存 ——
 
 type overlayLayout struct {
-	dpi        int
-	unit       float64
-	shadowPad  int32
-	cardW      int32
-	winW       int32
-	winH       int32
-	compactH   float64
-	maxCardH   float64
-	padV       int32
-	padLeft    int32
-	indW       int32
-	textLeft   int32
-	textRight  int32
-	textW      int32
-	rightEdge  int32
-	rightSlotW int32
-	radius     float64
-	borderW    float64
-	lineH      int32
-	barW       float64
-	barGap     float64
-	barMaxH    float64
+	dpi          int
+	unit         float64
+	shadowPad    int32
+	cardW        int32
+	winW         int32
+	winH         int32
+	compactH     float64
+	maxCardH     float64
+	padV         int32
+	padLeft      int32
+	indW         int32
+	textLeft     int32
+	textRight    int32
+	textW        int32
+	rightEdge    int32
+	rightSlotW   int32
+	radius       float64
+	borderW      float64
+	lineH        int32
+	barW         float64
+	barGap       float64
+	barMaxH      float64
+	subtitle     bool
+	fontSize     int
+	lines        int
+	cardWLogical int32
+	opacity      float64
+	headerH      int32
+	headerGap    int32
 }
 
 type textMask struct {
@@ -252,8 +261,35 @@ var glassNoise = func() [64 * 64]float64 {
 	return t
 }()
 
-func (a *App) overlayLayout() overlayLayout {
-	if a.layoutCacheValid && a.layoutCache.dpi == a.dpi {
+func (a *App) overlayLayoutFor(subtitle bool) overlayLayout {
+	fontSize := store.SubtitleDefaultFontSize
+	lines := store.SubtitleDefaultLines
+	cardWLogical := int32(store.SubtitleDefaultWidth)
+	opacity := float64(store.SubtitleDefaultOpacity) / 100.0
+	if subtitle {
+		cfg := a.subtitleConfig()
+		fontSize = cfg.FontSize
+		if fontSize < store.SubtitleMinFontSize || fontSize > store.SubtitleMaxFontSize {
+			fontSize = store.SubtitleDefaultFontSize
+		}
+		lines = cfg.Lines
+		if lines < store.SubtitleMinLines || lines > store.SubtitleMaxLines {
+			lines = store.SubtitleDefaultLines
+		}
+		cardWLogical = int32(cfg.Width)
+		if cardWLogical < store.SubtitleMinWidth || cardWLogical > store.SubtitleMaxWidth {
+			cardWLogical = store.SubtitleDefaultWidth
+		}
+		opacity = float64(cfg.Opacity) / 100.0
+		if opacity < float64(store.SubtitleMinOpacity)/100.0 || opacity > float64(store.SubtitleMaxOpacity)/100.0 {
+			opacity = float64(store.SubtitleDefaultOpacity) / 100.0
+		}
+	} else {
+		opacity = 0.5
+	}
+	if a.layoutCacheValid && a.layoutCache.dpi == a.dpi && a.layoutCache.subtitle == subtitle &&
+		a.layoutCache.fontSize == fontSize && a.layoutCache.lines == lines &&
+		a.layoutCache.cardWLogical == cardWLogical && a.layoutCache.opacity == clamp01(opacity) {
 		return a.layoutCache
 	}
 	u := float64(a.dpi) / 96.0
@@ -261,7 +297,7 @@ func (a *App) overlayLayout() overlayLayout {
 		u = 1
 	}
 	shadowPad := a.scale(14)
-	cardW := a.scale(540)
+	cardW := a.scale(cardWLogical)
 	padV := a.scale(16)
 	padLeft := a.scale(24)
 	padRight := a.scale(20)
@@ -269,41 +305,75 @@ func (a *App) overlayLayout() overlayLayout {
 	textGap := a.scale(12)
 	rightSlotW := a.scale(78)
 	rightGap := a.scale(10)
+	if subtitle {
+		rightSlotW = 0
+		rightGap = 0
+		padV = a.scale(14)
+	}
 	rightEdge := shadowPad + cardW - padRight
 	textLeft := shadowPad + padLeft + indW + textGap
 	textRight := rightEdge - rightSlotW - rightGap
-	lineH := a.measureLineHeight()
-	if lineH <= 0 {
-		lineH = int32(math.Round(27 * u))
+	var lineH int32
+	if subtitle {
+		lineH = a.measureLineHeightFor(a.hwndSubFont)
+		if lineH <= 0 {
+			lineH = int32(math.Round(float64(fontSize) * 1.588 * u))
+		}
+	} else {
+		lineH = a.measureLineHeightFor(a.hwndFont)
+		if lineH <= 0 {
+			lineH = int32(math.Round(27 * u))
+		}
 	}
-	compactH := math.Max(60*u, float64(lineH)+float64(2*padV))
-	maxTextH := float64(lineH) * 2
-	maxCardH := maxTextH + float64(2*padV)
+	headerH := int32(0)
+	headerGap := int32(0)
+	var compactH, maxCardH float64
+	if subtitle {
+		headerH = a.measureLineHeightFor(a.hwndStatusFont)
+		if headerH <= 0 {
+			headerH = int32(math.Round(15 * u))
+		}
+		headerGap = a.scale(3)
+		base := float64(2*padV + headerH + headerGap)
+		compactH = math.Max(60*u, base+float64(lineH))
+		maxCardH = base + float64(lineH)*float64(lines)
+	} else {
+		compactH = math.Max(60*u, float64(lineH)+float64(2*padV))
+		maxTextH := float64(lineH) * 2
+		maxCardH = maxTextH + float64(2*padV)
+	}
 	winW := cardW + 2*shadowPad
 	winH := int32(math.Ceil(maxCardH)) + 2*shadowPad
 	lay := overlayLayout{
-		dpi:        a.dpi,
-		unit:       u,
-		shadowPad:  shadowPad,
-		cardW:      cardW,
-		winW:       winW,
-		winH:       winH,
-		compactH:   compactH,
-		maxCardH:   maxCardH,
-		padV:       padV,
-		padLeft:    padLeft,
-		indW:       indW,
-		textLeft:   textLeft,
-		textRight:  textRight,
-		textW:      textRight - textLeft,
-		rightEdge:  rightEdge,
-		rightSlotW: rightSlotW,
-		radius:     30 * u,
-		borderW:    math.Max(1, 1.1*u),
-		lineH:      lineH,
-		barW:       3 * u,
-		barGap:     3 * u,
-		barMaxH:    22 * u,
+		dpi:          a.dpi,
+		unit:         u,
+		shadowPad:    shadowPad,
+		cardW:        cardW,
+		winW:         winW,
+		winH:         winH,
+		compactH:     compactH,
+		maxCardH:     maxCardH,
+		padV:         padV,
+		padLeft:      padLeft,
+		indW:         indW,
+		textLeft:     textLeft,
+		textRight:    textRight,
+		textW:        textRight - textLeft,
+		rightEdge:    rightEdge,
+		rightSlotW:   rightSlotW,
+		radius:       30 * u,
+		borderW:      math.Max(1, 1.1*u),
+		lineH:        lineH,
+		barW:         3 * u,
+		barGap:       3 * u,
+		barMaxH:      22 * u,
+		subtitle:     subtitle,
+		fontSize:     fontSize,
+		lines:        lines,
+		cardWLogical: cardWLogical,
+		opacity:      clamp01(opacity),
+		headerH:      headerH,
+		headerGap:    headerGap,
 	}
 	a.layoutCache = lay
 	a.layoutCacheValid = true
@@ -341,12 +411,16 @@ func (a *App) measureTextRect(font uintptr, text string, width int32, flags uint
 	return r
 }
 
-func (a *App) measureLineHeight() int32 {
-	if a.hwndFont == 0 {
+func (a *App) measureLineHeightFor(font uintptr) int32 {
+	if font == 0 {
 		return 0
 	}
-	r := a.measureTextRect(a.hwndFont, "国Ag", 0, DT_LEFT|DT_SINGLELINE|DT_NOPREFIX)
+	r := a.measureTextRect(font, "国Ag", 0, DT_LEFT|DT_SINGLELINE|DT_NOPREFIX)
 	return r.Bottom - r.Top
+}
+
+func (a *App) measureLineHeight() int32 {
+	return a.measureLineHeightFor(a.hwndFont)
 }
 
 func createUIFont(height int32, weight, charset uintptr, face *uint16) uintptr {
@@ -358,12 +432,13 @@ func createUIFont(height int32, weight, charset uintptr, face *uint16) uintptr {
 }
 
 func (a *App) deleteFonts() {
-	for _, p := range []*uintptr{&a.hwndFont, &a.hwndHintFont, &a.hwndStatusFont, &a.hwndTimeFont} {
+	for _, p := range []*uintptr{&a.hwndFont, &a.hwndSubFont, &a.hwndHintFont, &a.hwndStatusFont, &a.hwndTimeFont} {
 		if *p != 0 {
 			procDeleteObject.Call(*p)
 			*p = 0
 		}
 	}
+	a.subFontSize = 0
 }
 
 func (a *App) recreateFonts() {
@@ -371,6 +446,12 @@ func (a *App) recreateFonts() {
 	a.clearOverlayCaches()
 	face := utf16Ptr("Microsoft YaHei UI")
 	a.hwndFont = createUIFont(-a.scale(17), 500, 134, face)
+	subSize := a.subtitleConfig().FontSize
+	if subSize < store.SubtitleMinFontSize || subSize > store.SubtitleMaxFontSize {
+		subSize = store.SubtitleDefaultFontSize
+	}
+	a.subFontSize = subSize
+	a.hwndSubFont = createUIFont(-a.scale(int32(subSize)), 600, 134, face)
 	a.hwndHintFont = createUIFont(-a.scale(13), 500, 134, face)
 	a.hwndStatusFont = createUIFont(-a.scale(11), 600, 134, face)
 	mono := utf16Ptr("Segoe UI")
@@ -382,6 +463,7 @@ func (a *App) clearOverlayCaches() {
 	a.mainMaskText = ""
 	a.mainMaskW = 0
 	a.mainMaskDpi = 0
+	a.mainMaskSub = false
 	a.mainMask = nil
 	a.mainShadow = nil
 	a.smallMasks = nil
@@ -401,6 +483,15 @@ func (a *App) fontSpecFor(font uintptr) (overlayFontSpec, bool) {
 	switch font {
 	case a.hwndFont:
 		return overlayFontSpec{height: -a.scale(17), weight: 500, charset: 134, face: "Microsoft YaHei UI"}, true
+	case a.hwndSubFont:
+		size := a.subFontSize
+		if size < store.SubtitleMinFontSize || size > store.SubtitleMaxFontSize {
+			size = a.subtitleConfig().FontSize
+		}
+		if size < store.SubtitleMinFontSize || size > store.SubtitleMaxFontSize {
+			size = store.SubtitleDefaultFontSize
+		}
+		return overlayFontSpec{height: -a.scale(int32(size)), weight: 600, charset: 134, face: "Microsoft YaHei UI"}, true
 	case a.hwndHintFont:
 		return overlayFontSpec{height: -a.scale(13), weight: 500, charset: 134, face: "Microsoft YaHei UI"}, true
 	case a.hwndStatusFont:
@@ -643,13 +734,19 @@ func makeShadowMask(m *textMask, dilateR, blurR int) *textMask {
 
 func (a *App) ensureMainMask(text string, lay overlayLayout) {
 	w := lay.textW
-	if a.mainMask != nil && a.mainMaskText == text && a.mainMaskW == w && a.mainMaskDpi == a.dpi {
+	if a.mainMask != nil && a.mainMaskText == text && a.mainMaskW == w &&
+		a.mainMaskDpi == a.dpi && a.mainMaskSub == lay.subtitle {
 		return
+	}
+	font := a.hwndFont
+	if lay.subtitle {
+		font = a.hwndSubFont
 	}
 	a.mainMaskText = text
 	a.mainMaskW = w
 	a.mainMaskDpi = a.dpi
-	a.mainMask = a.renderTextMask(a.hwndFont, text, w, DT_LEFT|DT_WORDBREAK|DT_NOPREFIX)
+	a.mainMaskSub = lay.subtitle
+	a.mainMask = a.renderTextMask(font, text, w, DT_LEFT|DT_WORDBREAK|DT_NOPREFIX)
 	if a.mainMask != nil {
 		a.mainShadow = makeShadowMask(a.mainMask, 1, 1)
 	} else {
@@ -1134,9 +1231,21 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 					bgR := lerp(28, 12, yRel) + noise*5
 					bgG := lerp(32, 15, yRel) + noise*5
 					bgB := lerp(45, 24, yRel) + noise*6
-					bgA := lerp(0.46, 0.55, yRel) + noise*0.014
-					if bgA > 0.55 {
-						bgA = 0.55
+					op := lay.opacity
+					if op <= 0 {
+						op = 0.5
+					}
+					maxBgA := op * 1.10
+					if maxBgA > 0.98 {
+						maxBgA = 0.98
+					}
+					minBgA := op * 0.92
+					if minBgA > maxBgA {
+						minBgA = maxBgA
+					}
+					bgA := lerp(minBgA, maxBgA, yRel) + noise*0.014
+					if bgA > maxBgA {
+						bgA = maxBgA
 					}
 					overPixel(pix, idx, bgR, bgG, bgB, clamp01(bgA)*cov)
 					// 左侧状态色柔和晕染
@@ -1187,8 +1296,16 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 			drawCapsule(pix, winW, winH, bx, cyMid, lay.barW*0.5, bh*0.5, 1.8*u, accent.r, accent.g, accent.b, 0.16)
 			drawCapsule(pix, winW, winH, bx, cyMid, lay.barW*0.5, bh*0.5, 0, accent.r, accent.g, accent.b, 0.96)
 		}
+	} else if st.Subtitle {
+		// 字幕模式其余状态保持极简状态点，避免过多图标干扰正文。
+		a.drawStatusGlyph(pix, winW, winH, indCX, cyMid, u, OverlayPreparing, accent)
 	} else {
 		a.drawStatusGlyph(pix, winW, winH, indCX, cyMid, u, st.Level, accent)
+	}
+
+	if st.Subtitle {
+		a.compositeSubtitleText(pix, winW, winH, lay, st, cardTop, cardBottom, accent)
+		return
 	}
 
 	// 3) 正文 / 提示 / 计时 / 状态小字
@@ -1281,6 +1398,94 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 	}
 }
 
+func (a *App) compositeSubtitleText(pix []byte, winW, winH int, lay overlayLayout, st OverlayState, cardTop, cardBottom float64, accent colorF) {
+	u := lay.unit
+	cardTopI := int(math.Round(cardTop))
+	cardBottomI := int(math.Round(cardBottom))
+	headerTop := cardTopI + int(lay.padV)
+	headerMid := float64(headerTop) + float64(lay.headerH)/2
+	textLeft := int(lay.textLeft)
+
+	// 顶部状态小字：只做极简提示，不抢正文层级。
+	statusText := strings.TrimSpace(st.Status)
+	if statusText == "" {
+		statusText = "实时字幕"
+	}
+	if a.hwndStatusFont != 0 && lay.textW > 0 {
+		cm := a.getSmallMask(4, a.hwndStatusFont, statusText, false, lay.textW)
+		if cm != nil && cm.mask != nil {
+			dx := textLeft
+			dy := int(math.Round(headerMid - float64(cm.mask.h)/2))
+			blendMask(pix, winW, winH, cm.mask, dx, dy, accent.r, accent.g, accent.b, 0.88)
+		}
+	}
+
+	bodyTop := headerTop + int(lay.headerH+lay.headerGap)
+	bodyBottom := cardBottomI - int(lay.padV)
+	viewH := bodyBottom - bodyTop
+	if viewH <= 0 {
+		return
+	}
+	font := a.hwndSubFont
+	if font == 0 {
+		return
+	}
+	body := subtitleDisplayText(st, lay)
+	if body != "" {
+		a.ensureMainMask(body, lay)
+		if a.mainMask != nil {
+			m := a.mainMask
+			offset := int(math.Round(a.scrollCur))
+			if offset < 0 {
+				offset = 0
+			}
+			maxScroll := 0
+			if m.h > viewH {
+				maxScroll = m.h - viewH
+			}
+			if offset > maxScroll {
+				offset = maxScroll
+			}
+			fadePx := math.Min(12*u, float64(viewH)/4)
+			topFade := offset > 0
+			bottomFade := offset+viewH < m.h-1
+			if a.mainShadow != nil {
+				shOff := int(math.Round(1.0 * u))
+				if shOff < 1 {
+					shOff = 1
+				}
+				blendMainText(pix, winW, winH, a.mainShadow, textLeft, bodyTop, bodyBottom, offset, fadePx, topFade, bottomFade, 6, 8, 14, 0.30)
+				blendMainText(pix, winW, winH, a.mainShadow, textLeft, bodyTop, bodyBottom, offset-shOff, fadePx, topFade, bottomFade, 6, 8, 14, 0.20)
+			}
+			blendMainText(pix, winW, winH, m, textLeft, bodyTop, bodyBottom, offset, fadePx, topFade, bottomFade, 250, 251, 253, 0.99)
+		}
+		return
+	}
+
+	placeholder := subtitlePlaceholder
+	if strings.Contains(st.Status, "停止") {
+		placeholder = subtitleStoppedPlaceholder
+	}
+	cm := a.getSmallMask(5, font, placeholder, true, lay.textW)
+	if cm == nil || cm.mask == nil {
+		return
+	}
+	dx := textLeft
+	dy := bodyTop + (viewH-cm.mask.h)/2
+	if dy < bodyTop {
+		dy = bodyTop
+	}
+	if cm.shadow != nil {
+		shOff := int(math.Round(1.0 * u))
+		if shOff < 1 {
+			shOff = 1
+		}
+		blendMask(pix, winW, winH, cm.shadow, dx, dy, 6, 8, 14, 0.26)
+		blendMask(pix, winW, winH, cm.shadow, dx, dy+shOff, 6, 8, 14, 0.20)
+	}
+	blendMask(pix, winW, winH, cm.mask, dx, dy, 240, 244, 251, 0.78)
+}
+
 // —— 分层窗口表面与提交 ——
 
 func (a *App) ensureLayerSurface(w, h int32) bool {
@@ -1351,7 +1556,7 @@ func (a *App) renderOverlay() {
 	if !st.Visible {
 		return
 	}
-	lay := a.overlayLayout()
+	lay := a.overlayLayoutFor(st.Subtitle)
 	if !a.ensureLayerSurface(lay.winW, lay.winH) {
 		return
 	}

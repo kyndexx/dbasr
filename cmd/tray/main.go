@@ -173,6 +173,8 @@ type Engine struct {
 	targetHwnd uintptr
 	lastText   string
 	gen        uint64
+
+	subtitle subtitleManager
 }
 
 func setupLogging() func() {
@@ -214,6 +216,11 @@ func main() {
 	}
 	log.Printf("[INIT] DeviceID=%s", creds.DeviceID)
 
+	// 启动时应用已保存的麦克风选择（早于 Engine 创建及任何采集）。
+	if id, ok, err := store.LoadInputDeviceID(); err == nil && ok {
+		mic.SetPreferredDeviceID(id)
+	}
+
 	app := tray.NewApp()
 	cfg := asr.DefaultConfig()
 	cfg.DeviceID = creds.DeviceID
@@ -232,6 +239,7 @@ func main() {
 	defer eng.client.Close()
 	app.OnStart(eng.onStart)
 	app.OnStop(eng.onStop)
+	app.OnSubtitleToggle(eng.onSubtitleToggle)
 
 	// 首次启动后台预热连接，不阻塞 UI/热键
 	eng.prewarm()
@@ -324,7 +332,7 @@ func (eng *Engine) prewarm() {
 
 func (eng *Engine) onStart() {
 	eng.mu.Lock()
-	if eng.state != stateIdle {
+	if eng.state != stateIdle || eng.subtitle.isBusy() {
 		eng.mu.Unlock()
 		eng.app.ResetRecording()
 		return
@@ -804,9 +812,9 @@ func (eng *Engine) runSession(s *session) {
 				eng.sess = nil
 				eng.state = stateIdle
 			}
-			eng.mu.Unlock()
 			eng.app.ResetRecording()
 			eng.app.HideOverlay()
+			eng.mu.Unlock()
 			eng.prewarm()
 		}
 	}()
@@ -946,8 +954,8 @@ func (eng *Engine) failStart(s *session, status, detail string, canceled bool, c
 	} else {
 		eng.app.UpdateOverlay(status, detail, tray.OverlayError)
 	}
-	eng.mu.Unlock()
 	eng.app.ResetRecording()
+	eng.mu.Unlock()
 	if !canceled {
 		eng.scheduleHide(gen, 2600*time.Millisecond)
 	}
@@ -1020,8 +1028,8 @@ func (eng *Engine) completeSession(s *session, res string, err error) {
 		eng.state = stateIdle
 	}
 	gen := eng.gen
-	eng.mu.Unlock()
 	eng.app.ResetRecording()
+	eng.mu.Unlock()
 	eng.scheduleHide(gen, delay)
 	eng.prewarm()
 }
@@ -1030,7 +1038,7 @@ func (eng *Engine) scheduleHide(gen uint64, delay time.Duration) {
 	go func() {
 		time.Sleep(delay)
 		eng.mu.Lock()
-		if eng.state == stateIdle && eng.gen == gen {
+		if eng.state == stateIdle && eng.gen == gen && !eng.subtitle.isBusy() {
 			eng.app.HideOverlay()
 			eng.app.SetOverlayAudioLevel(0)
 		}

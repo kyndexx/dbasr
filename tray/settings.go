@@ -9,6 +9,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
+	"online_asr_go/mic"
 	"online_asr_go/store"
 )
 
@@ -20,6 +21,18 @@ const (
 	settingsHitToggle
 	settingsHitClose
 	settingsHitDone
+	settingsHitSubHotkey
+	settingsHitFontMinus
+	settingsHitFontPlus
+	settingsHitLinesMinus
+	settingsHitLinesPlus
+	settingsHitOpacityMinus
+	settingsHitOpacityPlus
+	settingsHitWidthMinus
+	settingsHitWidthPlus
+	settingsHitClickThrough
+	settingsHitLocked
+	settingsHitResetPos
 )
 
 const (
@@ -59,6 +72,7 @@ const (
 	settingsDTCenter      = 0x00000001
 	settingsDTRight       = 0x00000002
 	settingsDTVCenter     = 0x00000004
+	settingsDTWordBreak   = 0x00000010
 	settingsDTSingleLine  = 0x00000020
 	settingsDTEndEllipsis = 0x00008000
 	settingsDTNoPrefix    = 0x00000800
@@ -210,21 +224,45 @@ type settingsTrackMouseData struct {
 	HoverTime uint32
 }
 
+type settingsStepperLayout struct {
+	label settingsRECT
+	minus settingsRECT
+	val   settingsRECT
+	plus  settingsRECT
+}
+
 type settingsLayout struct {
-	w, h      int32
-	title     settingsRECT
-	closeBtn  settingsRECT
-	hotkeyLbl settingsRECT
-	hotkeyBtn settingsRECT
-	hint      settingsRECT
-	divider1Y int32
-	autoLbl   settingsRECT
-	autoDesc  settingsRECT
-	toggle    settingsRECT
-	divider2Y int32
-	status    settingsRECT
-	doneBtn   settingsRECT
-	escHint   settingsRECT
+	w, h          int32
+	title         settingsRECT
+	closeBtn      settingsRECT
+	dictHotkeyLbl settingsRECT
+	dictHotkeyBtn settingsRECT
+	subHotkeyLbl  settingsRECT
+	subHotkeyBtn  settingsRECT
+	hint          settingsRECT
+	divider1Y     int32
+	subTitle      settingsRECT
+	fontStep      settingsStepperLayout
+	linesStep     settingsStepperLayout
+	opacityStep   settingsStepperLayout
+	widthStep     settingsStepperLayout
+	clickLbl      settingsRECT
+	clickToggle   settingsRECT
+	lockLbl       settingsRECT
+	lockToggle    settingsRECT
+	posLbl        settingsRECT
+	posResetBtn   settingsRECT
+	divider2Y     int32
+	langLbl       settingsRECT
+	langNote      settingsRECT
+	divider3Y     int32
+	autoLbl       settingsRECT
+	autoDesc      settingsRECT
+	autoToggle    settingsRECT
+	divider4Y     int32
+	status        settingsRECT
+	doneBtn       settingsRECT
+	escHint       settingsRECT
 }
 
 type settingsState struct {
@@ -275,14 +313,16 @@ type settingsState struct {
 	cursorArrow uintptr
 	cursorHand  uintptr
 
-	recording   bool
-	autoEnabled bool
-	hover       int
-	pressed     int
-	tracking    bool
-	captured    bool
-	status      string
-	statusLevel int
+	recording    bool
+	recordingSub bool
+	subCfg       store.SubtitleConfig
+	autoEnabled  bool
+	hover        int
+	pressed      int
+	tracking     bool
+	captured     bool
+	status       string
+	statusLevel  int
 }
 
 func settingsScale(dpi int, v int32) int32 {
@@ -296,43 +336,106 @@ func (s *settingsState) scale(v int32) int32 {
 	return settingsScale(s.dpi, v)
 }
 
+func (s *settingsState) stepperLayout(x, y, colW int32) settingsStepperLayout {
+	h := s.scale(30)
+	btnW := s.scale(26)
+	valW := s.scale(62)
+	gap := s.scale(4)
+	plus := settingsRECT{Left: x + colW - btnW, Top: y, Right: x + colW, Bottom: y + h}
+	val := settingsRECT{Left: plus.Left - gap - valW, Top: y, Right: plus.Left - gap, Bottom: y + h}
+	minus := settingsRECT{Left: val.Left - gap - btnW, Top: y, Right: val.Left - gap, Bottom: y + h}
+	label := settingsRECT{Left: x, Top: y, Right: minus.Left - s.scale(6), Bottom: y + h}
+	return settingsStepperLayout{label: label, minus: minus, val: val, plus: plus}
+}
+
 func (s *settingsState) layout() settingsLayout {
-	w := s.scale(440)
-	h := s.scale(370)
-	pad := s.scale(26)
-	titleTop := s.scale(20)
-	titleH := s.scale(30)
+	w := s.scale(520)
+	h := s.scale(568)
+	pad := s.scale(24)
+	contentW := w - 2*pad
+	colGap := s.scale(12)
+	colW := (contentW - colGap) / 2
+	leftX := pad
+	rightX := pad + colW + colGap
+
+	titleTop := s.scale(16)
+	titleH := s.scale(28)
 	closeSize := s.scale(32)
-	closeTop := s.scale(18)
+	closeTop := s.scale(14)
 
-	hotkeyLabelTop := s.scale(68)
-	hotkeyTop := s.scale(92)
-	hotkeyH := s.scale(52)
+	hkLblTop := s.scale(50)
+	hkLblH := s.scale(18)
+	hkTop := s.scale(68)
+	hkH := s.scale(44)
+	hintTop := s.scale(118)
+	hintH := s.scale(16)
+	divider1Y := s.scale(140)
 
-	autoLabelTop := s.scale(206)
-	toggleW := s.scale(52)
-	toggleH := s.scale(28)
-	toggleTop := s.scale(214)
+	subTitleTop := s.scale(150)
+	subTitleH := s.scale(18)
+	row1Y := s.scale(172)
+	row2Y := s.scale(206)
+	toggleTop := s.scale(244)
+	toggleRowH := s.scale(30)
+	toggleW := s.scale(44)
+	toggleH := s.scale(24)
+	toggleY := toggleTop + (toggleRowH-toggleH)/2
+	posTop := s.scale(280)
+	posH := s.scale(28)
+	resetW := s.scale(132)
+	divider2Y := s.scale(318)
+
+	langLblTop := s.scale(328)
+	langLblH := s.scale(18)
+	langNoteTop := s.scale(348)
+	langNoteH := s.scale(38)
+	divider3Y := s.scale(396)
+
+	autoTop := s.scale(408)
+	autoToggleW := s.scale(52)
+	autoToggleH := s.scale(28)
+	autoToggleTop := s.scale(414)
+	divider4Y := s.scale(460)
+
+	statusTop := s.scale(470)
+	statusH := s.scale(24)
 	doneW := s.scale(96)
 	doneH := s.scale(38)
-	doneTop := s.scale(312)
+	doneTop := s.scale(508)
 
 	return settingsLayout{
-		w:         w,
-		h:         h,
-		title:     settingsRECT{Left: pad, Top: titleTop, Right: s.scale(280), Bottom: titleTop + titleH},
-		closeBtn:  settingsRECT{Left: w - s.scale(22) - closeSize, Top: closeTop, Right: w - s.scale(22), Bottom: closeTop + closeSize},
-		hotkeyLbl: settingsRECT{Left: pad, Top: hotkeyLabelTop, Right: w - pad, Bottom: hotkeyLabelTop + s.scale(18)},
-		hotkeyBtn: settingsRECT{Left: pad, Top: hotkeyTop, Right: w - pad, Bottom: hotkeyTop + hotkeyH},
-		hint:      settingsRECT{Left: pad, Top: s.scale(152), Right: w - pad, Bottom: s.scale(176)},
-		divider1Y: s.scale(190),
-		autoLbl:   settingsRECT{Left: pad, Top: autoLabelTop, Right: w - pad - s.scale(70), Bottom: autoLabelTop + s.scale(22)},
-		autoDesc:  settingsRECT{Left: pad, Top: s.scale(230), Right: w - pad - s.scale(70), Bottom: s.scale(250)},
-		toggle:    settingsRECT{Left: w - pad - toggleW, Top: toggleTop, Right: w - pad, Bottom: toggleTop + toggleH},
-		divider2Y: s.scale(262),
-		status:    settingsRECT{Left: pad, Top: s.scale(272), Right: w - pad, Bottom: s.scale(296)},
-		doneBtn:   settingsRECT{Left: w - pad - doneW, Top: doneTop, Right: w - pad, Bottom: doneTop + doneH},
-		escHint:   settingsRECT{Left: pad, Top: doneTop, Right: w - pad - doneW - s.scale(8), Bottom: doneTop + doneH},
+		w:             w,
+		h:             h,
+		title:         settingsRECT{Left: pad, Top: titleTop, Right: s.scale(280), Bottom: titleTop + titleH},
+		closeBtn:      settingsRECT{Left: w - s.scale(22) - closeSize, Top: closeTop, Right: w - s.scale(22), Bottom: closeTop + closeSize},
+		dictHotkeyLbl: settingsRECT{Left: leftX, Top: hkLblTop, Right: leftX + colW, Bottom: hkLblTop + hkLblH},
+		dictHotkeyBtn: settingsRECT{Left: leftX, Top: hkTop, Right: leftX + colW, Bottom: hkTop + hkH},
+		subHotkeyLbl:  settingsRECT{Left: rightX, Top: hkLblTop, Right: rightX + colW, Bottom: hkLblTop + hkLblH},
+		subHotkeyBtn:  settingsRECT{Left: rightX, Top: hkTop, Right: rightX + colW, Bottom: hkTop + hkH},
+		hint:          settingsRECT{Left: pad, Top: hintTop, Right: w - pad, Bottom: hintTop + hintH},
+		divider1Y:     divider1Y,
+		subTitle:      settingsRECT{Left: pad, Top: subTitleTop, Right: w - pad, Bottom: subTitleTop + subTitleH},
+		fontStep:      s.stepperLayout(leftX, row1Y, colW),
+		linesStep:     s.stepperLayout(rightX, row1Y, colW),
+		opacityStep:   s.stepperLayout(leftX, row2Y, colW),
+		widthStep:     s.stepperLayout(rightX, row2Y, colW),
+		clickLbl:      settingsRECT{Left: leftX, Top: toggleTop, Right: leftX + colW - toggleW - s.scale(8), Bottom: toggleTop + toggleRowH},
+		clickToggle:   settingsRECT{Left: leftX + colW - toggleW, Top: toggleY, Right: leftX + colW, Bottom: toggleY + toggleH},
+		lockLbl:       settingsRECT{Left: rightX, Top: toggleTop, Right: rightX + colW - toggleW - s.scale(8), Bottom: toggleTop + toggleRowH},
+		lockToggle:    settingsRECT{Left: rightX + colW - toggleW, Top: toggleY, Right: rightX + colW, Bottom: toggleY + toggleH},
+		posLbl:        settingsRECT{Left: leftX, Top: posTop, Right: w - pad - resetW - s.scale(10), Bottom: posTop + posH},
+		posResetBtn:   settingsRECT{Left: w - pad - resetW, Top: posTop, Right: w - pad, Bottom: posTop + posH},
+		divider2Y:     divider2Y,
+		langLbl:       settingsRECT{Left: pad, Top: langLblTop, Right: w - pad, Bottom: langLblTop + langLblH},
+		langNote:      settingsRECT{Left: pad, Top: langNoteTop, Right: w - pad, Bottom: langNoteTop + langNoteH},
+		divider3Y:     divider3Y,
+		autoLbl:       settingsRECT{Left: pad, Top: autoTop, Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(22)},
+		autoDesc:      settingsRECT{Left: pad, Top: autoTop + s.scale(20), Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(42)},
+		autoToggle:    settingsRECT{Left: w - pad - autoToggleW, Top: autoToggleTop, Right: w - pad, Bottom: autoToggleTop + autoToggleH},
+		divider4Y:     divider4Y,
+		status:        settingsRECT{Left: pad, Top: statusTop, Right: w - pad, Bottom: statusTop + statusH},
+		doneBtn:       settingsRECT{Left: w - pad - doneW, Top: doneTop, Right: w - pad, Bottom: doneTop + doneH},
+		escHint:       settingsRECT{Left: pad, Top: doneTop, Right: w - pad - doneW - s.scale(8), Bottom: doneTop + doneH},
 	}
 }
 
@@ -575,6 +678,7 @@ func (s *settingsState) cleanup() {
 	s.brushes = nil
 	s.nullPen = 0
 	s.recording = false
+	s.recordingSub = false
 	s.pressed = 0
 	s.captured = false
 	s.tracking = false
@@ -640,6 +744,114 @@ func (s *settingsState) paint(hdc uintptr) {
 	procSettingsBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, settingsSRCCOPY)
 }
 
+func (s *settingsState) drawHotkeyButton(hdc uintptr, r settingsRECT, keyText string, rec bool, hitID int, textColor, mutedColor uintptr) {
+	btnFill := s.brSurface
+	btnPen := s.penBorder
+	if rec {
+		btnFill = s.brRecordingBg
+		btnPen = s.penAccent
+	} else if s.pressed == hitID {
+		btnFill = s.brSurfacePressed
+		btnPen = s.penAccent
+	} else if s.hover == hitID {
+		btnFill = s.brSurfaceHover
+		btnPen = s.penAccent
+	}
+	settingsRoundRect(hdc, r, s.scale(10), btnFill, btnPen)
+
+	sideW := s.scale(58)
+	sideRect := settingsRECT{
+		Left:   r.Right - s.scale(12) - sideW,
+		Top:    r.Top,
+		Right:  r.Right - s.scale(12),
+		Bottom: r.Bottom,
+	}
+	keyRect := settingsRECT{
+		Left:   r.Left + s.scale(14),
+		Top:    r.Top,
+		Right:  sideRect.Left - s.scale(8),
+		Bottom: r.Bottom,
+	}
+	if strings.TrimSpace(keyText) == "" {
+		keyText = "未设置"
+	}
+	keyColor := textColor
+	sideText := "点击修改"
+	if rec {
+		keyText = "请按下新快捷键…"
+		keyColor = settingsRGB(180, 166, 255)
+		sideText = "Esc 取消"
+	}
+	settingsDrawText(hdc, s.fontKey, keyColor, keyText, keyRect,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	settingsDrawText(hdc, s.fontSmall, mutedColor, sideText, sideRect,
+		settingsDTRight|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+}
+
+func (s *settingsState) drawToggle(hdc uintptr, r settingsRECT, on bool, hitID int) {
+	track := s.brToggleOff
+	if on {
+		track = s.brAccent
+		if s.pressed == hitID {
+			track = s.brAccentPressed
+		} else if s.hover == hitID {
+			track = s.brAccentHover
+		}
+	} else {
+		if s.pressed == hitID {
+			track = s.brToggleOffDown
+		} else if s.hover == hitID {
+			track = s.brToggleOffHover
+		}
+	}
+	toggleRadius := (r.Bottom - r.Top) / 2
+	settingsRoundRect(hdc, r, toggleRadius, track, s.nullPen)
+	knobD := (r.Bottom - r.Top) - s.scale(6)
+	if knobD < 5 {
+		knobD = 5
+	}
+	knobCY := (r.Top + r.Bottom) / 2
+	var knobCX int32
+	if on {
+		knobCX = r.Right - s.scale(3) - knobD/2
+	} else {
+		knobCX = r.Left + s.scale(3) + knobD/2
+	}
+	knobBrush := s.brKnobOff
+	if on {
+		knobBrush = s.brKnobOn
+		if s.hover == hitID {
+			knobBrush = s.brKnobOnHover
+		}
+	}
+	settingsFillEllipseBrush(hdc, knobCX, knobCY, knobD, knobBrush, s.nullPen)
+}
+
+func (s *settingsState) drawStepButton(hdc uintptr, r settingsRECT, glyph string, hitID int, textColor uintptr) {
+	fill := s.brSurface
+	pen := s.penBorder
+	if s.pressed == hitID {
+		fill = s.brSurfacePressed
+		pen = s.penAccent
+	} else if s.hover == hitID {
+		fill = s.brSurfaceHover
+		pen = s.penAccent
+	}
+	settingsRoundRect(hdc, r, s.scale(6), fill, pen)
+	settingsDrawText(hdc, s.fontBodyBold, textColor, glyph, r,
+		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+}
+
+func (s *settingsState) drawStepper(hdc uintptr, st settingsStepperLayout, label, value string, textColor uintptr, minusHit, plusHit int) {
+	settingsDrawText(hdc, s.fontBody, textColor, label, st.label,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	settingsRoundRect(hdc, st.val, s.scale(6), s.brBg, s.penBorder)
+	settingsDrawText(hdc, s.fontBodyBold, textColor, value, st.val,
+		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	s.drawStepButton(hdc, st.minus, "-", minusHit, textColor)
+	s.drawStepButton(hdc, st.plus, "+", plusHit, textColor)
+}
+
 func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 	w := rc.Right - rc.Left
 	h := rc.Bottom - rc.Top
@@ -665,6 +877,7 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 
 	textColor := settingsRGB(238, 240, 247)
 	mutedColor := settingsRGB(154, 163, 186)
+	sectionColor := settingsRGB(176, 184, 205)
 
 	// Header
 	settingsDrawText(hdc, s.fontTitle, textColor, "设置", lay.title,
@@ -684,56 +897,17 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 	settingsDrawText(hdc, s.fontBodyBold, closeText, "×", lay.closeBtn,
 		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
 
-	// Hotkey section
-	settingsDrawText(hdc, s.fontSection, settingsRGB(176, 184, 205), "快捷键", lay.hotkeyLbl,
+	// Hotkeys section (dictation + subtitle)
+	settingsDrawText(hdc, s.fontSection, sectionColor, "听写快捷键", lay.dictHotkeyLbl,
 		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	settingsDrawText(hdc, s.fontSection, sectionColor, "字幕快捷键", lay.subHotkeyLbl,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	s.drawHotkeyButton(hdc, lay.dictHotkeyBtn, hotkeyCfg.Key, s.recording, settingsHitHotkey, textColor, mutedColor)
+	s.drawHotkeyButton(hdc, lay.subHotkeyBtn, s.subCfg.Hotkey, s.recordingSub, settingsHitSubHotkey, textColor, mutedColor)
 
-	btnFill := s.brSurface
-	btnPen := s.penBorder
-	if s.recording {
-		btnFill = s.brRecordingBg
-		btnPen = s.penAccent
-	} else if s.pressed == settingsHitHotkey {
-		btnFill = s.brSurfacePressed
-		btnPen = s.penAccent
-	} else if s.hover == settingsHitHotkey {
-		btnFill = s.brSurfaceHover
-		btnPen = s.penAccent
-	}
-	settingsRoundRect(hdc, lay.hotkeyBtn, s.scale(10), btnFill, btnPen)
-
-	sideW := s.scale(76)
-	sideRect := settingsRECT{
-		Left:   lay.hotkeyBtn.Right - s.scale(14) - sideW,
-		Top:    lay.hotkeyBtn.Top,
-		Right:  lay.hotkeyBtn.Right - s.scale(14),
-		Bottom: lay.hotkeyBtn.Bottom,
-	}
-	keyRect := settingsRECT{
-		Left:   lay.hotkeyBtn.Left + s.scale(18),
-		Top:    lay.hotkeyBtn.Top,
-		Right:  sideRect.Left - s.scale(8),
-		Bottom: lay.hotkeyBtn.Bottom,
-	}
-	keyText := hotkeyCfg.Key
-	if strings.TrimSpace(keyText) == "" {
-		keyText = "未设置"
-	}
-	keyColor := textColor
-	sideText := "点击修改"
-	if s.recording {
-		keyText = "请按下新快捷键…"
-		keyColor = settingsRGB(180, 166, 255)
-		sideText = "Esc 取消"
-	}
-	settingsDrawText(hdc, s.fontKey, keyColor, keyText, keyRect,
-		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
-	settingsDrawText(hdc, s.fontSmall, mutedColor, sideText, sideRect,
-		settingsDTRight|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
-
-	hintText := "点击按钮后按下新的组合键，需包含修饰键（如 Ctrl+Shift+Z）"
+	hintText := "点击快捷键按钮后按下新的组合键，需包含修饰键（如 Ctrl+Shift+Z）"
 	hintColor := settingsRGB(140, 149, 174)
-	if s.recording {
+	if s.recording || s.recordingSub {
 		hintText = "请按住修饰键（Ctrl / Alt / Shift / Win）再按目标按键"
 		hintColor = settingsRGB(158, 140, 255)
 	}
@@ -744,52 +918,57 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 	if divH < 1 {
 		divH = 1
 	}
-	settingsFillRectBrush(hdc, settingsRECT{Left: lay.hotkeyBtn.Left, Top: lay.divider1Y, Right: w - s.scale(26), Bottom: lay.divider1Y + divH}, s.brDivider)
+	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider1Y, Right: w - s.scale(24), Bottom: lay.divider1Y + divH}, s.brDivider)
+
+	// Subtitle appearance section
+	settingsDrawText(hdc, s.fontBodyBold, textColor, "实时字幕", lay.subTitle,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	s.drawStepper(hdc, lay.fontStep, "字号", fmt.Sprintf("%d px", s.subCfg.FontSize), textColor, settingsHitFontMinus, settingsHitFontPlus)
+	s.drawStepper(hdc, lay.linesStep, "行数", fmt.Sprintf("%d 行", s.subCfg.Lines), textColor, settingsHitLinesMinus, settingsHitLinesPlus)
+	s.drawStepper(hdc, lay.opacityStep, "不透明度", fmt.Sprintf("%d%%", s.subCfg.Opacity), textColor, settingsHitOpacityMinus, settingsHitOpacityPlus)
+	s.drawStepper(hdc, lay.widthStep, "宽度", fmt.Sprintf("%d px", s.subCfg.Width), textColor, settingsHitWidthMinus, settingsHitWidthPlus)
+
+	settingsDrawText(hdc, s.fontBody, textColor, "点击穿透", lay.clickLbl,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	s.drawToggle(hdc, lay.clickToggle, s.subCfg.ClickThrough, settingsHitClickThrough)
+	settingsDrawText(hdc, s.fontBody, textColor, "锁定位置", lay.lockLbl,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	s.drawToggle(hdc, lay.lockToggle, s.subCfg.Locked, settingsHitLocked)
+
+	settingsDrawText(hdc, s.fontSmall, mutedColor, "字幕位置（拖动字幕窗后自动保存）", lay.posLbl,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	resetFill := s.brSurface
+	resetPen := s.penBorder
+	if s.pressed == settingsHitResetPos {
+		resetFill = s.brSurfacePressed
+		resetPen = s.penAccent
+	} else if s.hover == settingsHitResetPos {
+		resetFill = s.brSurfaceHover
+		resetPen = s.penAccent
+	}
+	settingsRoundRect(hdc, lay.posResetBtn, s.scale(8), resetFill, resetPen)
+	settingsDrawText(hdc, s.fontBody, textColor, "恢复默认位置", lay.posResetBtn,
+		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+
+	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider2Y, Right: w - s.scale(24), Bottom: lay.divider2Y + divH}, s.brDivider)
+
+	// Language mode (read-only)
+	settingsDrawText(hdc, s.fontBodyBold, textColor, "语言模式", lay.langLbl,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	settingsDrawText(hdc, s.fontSmall, settingsRGB(176, 184, 205),
+		"自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等",
+		lay.langNote, settingsDTLeft|settingsDTWordBreak|settingsDTNoPrefix)
+
+	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider3Y, Right: w - s.scale(24), Bottom: lay.divider3Y + divH}, s.brDivider)
 
 	// Autostart section
 	settingsDrawText(hdc, s.fontBodyBold, textColor, "开机启动", lay.autoLbl,
 		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
 	settingsDrawText(hdc, s.fontSmall, mutedColor, "登录 Windows 时自动启动", lay.autoDesc,
 		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	s.drawToggle(hdc, lay.autoToggle, s.autoEnabled, settingsHitToggle)
 
-	track := s.brToggleOff
-	if s.autoEnabled {
-		track = s.brAccent
-		if s.pressed == settingsHitToggle {
-			track = s.brAccentPressed
-		} else if s.hover == settingsHitToggle {
-			track = s.brAccentHover
-		}
-	} else {
-		if s.pressed == settingsHitToggle {
-			track = s.brToggleOffDown
-		} else if s.hover == settingsHitToggle {
-			track = s.brToggleOffHover
-		}
-	}
-	toggleRadius := (lay.toggle.Bottom - lay.toggle.Top) / 2
-	settingsRoundRect(hdc, lay.toggle, toggleRadius, track, s.nullPen)
-	knobD := (lay.toggle.Bottom - lay.toggle.Top) - s.scale(6)
-	if knobD < 5 {
-		knobD = 5
-	}
-	knobCY := (lay.toggle.Top + lay.toggle.Bottom) / 2
-	var knobCX int32
-	if s.autoEnabled {
-		knobCX = lay.toggle.Right - s.scale(3) - knobD/2
-	} else {
-		knobCX = lay.toggle.Left + s.scale(3) + knobD/2
-	}
-	knobBrush := s.brKnobOff
-	if s.autoEnabled {
-		knobBrush = s.brKnobOn
-		if s.hover == settingsHitToggle {
-			knobBrush = s.brKnobOnHover
-		}
-	}
-	settingsFillEllipseBrush(hdc, knobCX, knobCY, knobD, knobBrush, s.nullPen)
-
-	settingsFillRectBrush(hdc, settingsRECT{Left: lay.hotkeyBtn.Left, Top: lay.divider2Y, Right: w - s.scale(26), Bottom: lay.divider2Y + divH}, s.brDivider)
+	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider4Y, Right: w - s.scale(24), Bottom: lay.divider4Y + divH}, s.brDivider)
 
 	// Status / feedback line
 	statusText := s.status
@@ -827,14 +1006,58 @@ func (s *settingsState) hitTest(x, y int32) int {
 	switch {
 	case settingsContains(lay.closeBtn, x, y):
 		return settingsHitClose
-	case settingsContains(lay.hotkeyBtn, x, y):
+	case settingsContains(lay.dictHotkeyBtn, x, y):
 		return settingsHitHotkey
-	case settingsContains(lay.toggle, x, y):
+	case settingsContains(lay.subHotkeyBtn, x, y):
+		return settingsHitSubHotkey
+	case settingsContains(lay.fontStep.minus, x, y):
+		return settingsHitFontMinus
+	case settingsContains(lay.fontStep.plus, x, y):
+		return settingsHitFontPlus
+	case settingsContains(lay.linesStep.minus, x, y):
+		return settingsHitLinesMinus
+	case settingsContains(lay.linesStep.plus, x, y):
+		return settingsHitLinesPlus
+	case settingsContains(lay.opacityStep.minus, x, y):
+		return settingsHitOpacityMinus
+	case settingsContains(lay.opacityStep.plus, x, y):
+		return settingsHitOpacityPlus
+	case settingsContains(lay.widthStep.minus, x, y):
+		return settingsHitWidthMinus
+	case settingsContains(lay.widthStep.plus, x, y):
+		return settingsHitWidthPlus
+	case settingsContains(lay.clickToggle, x, y):
+		return settingsHitClickThrough
+	case settingsContains(lay.lockToggle, x, y):
+		return settingsHitLocked
+	case settingsContains(lay.posResetBtn, x, y):
+		return settingsHitResetPos
+	case settingsContains(lay.autoToggle, x, y):
 		return settingsHitToggle
 	case settingsContains(lay.doneBtn, x, y):
 		return settingsHitDone
 	}
 	return settingsHitNone
+}
+
+func (s *settingsState) updateSubCfg(change func(*store.SubtitleConfig), success string) {
+	cfg := s.subCfg
+	change(&cfg)
+	cfg = store.NormalizeSubtitleConfig(cfg)
+	if cfg == s.subCfg {
+		s.invalidate()
+		return
+	}
+	if err := store.SaveSubtitleConfig(cfg); err != nil {
+		log.Printf("[SETTINGS] save subtitle config failed: %v", err)
+		s.setStatus("保存字幕设置失败", settingsStatusError)
+		return
+	}
+	s.subCfg = cfg
+	if s.app != nil {
+		s.app.applySubtitleConfigUI(cfg)
+	}
+	s.setStatus(success, settingsStatusSuccess)
 }
 
 func (s *settingsState) handleButton(id int) {
@@ -844,6 +1067,7 @@ func (s *settingsState) handleButton(id int) {
 			s.invalidate()
 			return
 		}
+		s.recordingSub = false
 		s.recording = true
 		s.status = ""
 		s.statusLevel = settingsStatusNeutral
@@ -851,6 +1075,60 @@ func (s *settingsState) handleButton(id int) {
 			procSettingsSetFocus.Call(s.hwnd)
 		}
 		s.invalidate()
+	case settingsHitSubHotkey:
+		if s.recordingSub {
+			s.invalidate()
+			return
+		}
+		s.recording = false
+		s.recordingSub = true
+		s.status = ""
+		s.statusLevel = settingsStatusNeutral
+		if s.hwnd != 0 {
+			procSettingsSetFocus.Call(s.hwnd)
+		}
+		s.invalidate()
+	case settingsHitFontMinus:
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.FontSize-- }, "已调整字幕字号")
+	case settingsHitFontPlus:
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.FontSize++ }, "已调整字幕字号")
+	case settingsHitLinesMinus:
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.Lines-- }, "已调整字幕行数")
+	case settingsHitLinesPlus:
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.Lines++ }, "已调整字幕行数")
+	case settingsHitOpacityMinus:
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.Opacity -= 5 }, "已调整字幕不透明度")
+	case settingsHitOpacityPlus:
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.Opacity += 5 }, "已调整字幕不透明度")
+	case settingsHitWidthMinus:
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.Width -= 20 }, "已调整字幕宽度")
+	case settingsHitWidthPlus:
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.Width += 20 }, "已调整字幕宽度")
+	case settingsHitClickThrough:
+		on := !s.subCfg.ClickThrough
+		msg := "已关闭字幕点击穿透"
+		if on {
+			msg = "已开启字幕点击穿透"
+		} else if s.subCfg.Locked {
+			msg = "已关闭字幕点击穿透（解锁位置后可拖动）"
+		}
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.ClickThrough = on }, msg)
+	case settingsHitLocked:
+		on := !s.subCfg.Locked
+		msg := "已锁定字幕窗口位置"
+		if !on {
+			msg = "已解锁字幕窗口位置"
+			if s.subCfg.ClickThrough {
+				msg = "已解锁字幕窗口位置（关闭点击穿透后可拖动）"
+			}
+		}
+		s.updateSubCfg(func(c *store.SubtitleConfig) { c.Locked = on }, msg)
+	case settingsHitResetPos:
+		s.updateSubCfg(func(c *store.SubtitleConfig) {
+			c.PosX = 0
+			c.PosY = 0
+			c.HasCustomPos = false
+		}, "已恢复默认位置")
 	case settingsHitToggle:
 		s.toggleAutostart()
 	case settingsHitClose, settingsHitDone:
@@ -993,6 +1271,7 @@ func settingsFormatHotkey(mod uintptr, key string) string {
 func (s *settingsState) handleKey(vk uintptr, lParam uintptr) {
 	if vk == settingsVKEscape {
 		s.recording = false
+		s.recordingSub = false
 		s.setStatus("已取消录制", settingsStatusNeutral)
 		return
 	}
@@ -1021,7 +1300,11 @@ func (s *settingsState) handleKey(vk uintptr, lParam uintptr) {
 		return
 	}
 	log.Printf("[SETTINGS] captured hotkey %s", parsedName)
-	s.applyHotkey(parsedName, parsedMod, parsedVk)
+	if s.recordingSub {
+		s.applySubtitleHotkey(parsedName, parsedMod, parsedVk)
+	} else if s.recording {
+		s.applyHotkey(parsedName, parsedMod, parsedVk)
+	}
 }
 
 func (s *settingsState) applyHotkey(name string, mod, vk uintptr) {
@@ -1030,6 +1313,14 @@ func (s *settingsState) applyHotkey(name string, mod, vk uintptr) {
 		s.recording = false
 		s.setStatus("主窗口未就绪，无法注册快捷键", settingsStatusError)
 		settingsMessageBox(s.hwnd, "主窗口未就绪，无法注册快捷键。", s)
+		return
+	}
+	// 避免听写快捷键与字幕快捷键冲突。
+	subCfg := a.subtitleConfig()
+	if smod, svk, sname, err := ParseHotkey(subCfg.Hotkey); err == nil && smod == mod && svk == vk {
+		s.recording = false
+		s.setStatus("与实时字幕快捷键 "+sname+" 冲突", settingsStatusError)
+		settingsMessageBox(s.hwnd, fmt.Sprintf("快捷键 %s 已用于实时字幕，请选择其他组合。", name), s)
 		return
 	}
 	oldKey, oldMod, oldVk, oldEnabled := hotkeyCfg.Key, hotkeyCfg.Mod, hotkeyCfg.Vk, hotkeyCfg.enabled
@@ -1068,6 +1359,67 @@ func (s *settingsState) applyHotkey(name string, mod, vk uintptr) {
 	log.Printf("[SETTINGS] hotkey changed to %s", name)
 	s.recording = false
 	s.setStatus("已保存快捷键 "+name, settingsStatusSuccess)
+}
+
+func (s *settingsState) applySubtitleHotkey(name string, mod, vk uintptr) {
+	a := s.app
+	if a == nil || a.hwnd == 0 {
+		s.recordingSub = false
+		s.setStatus("主窗口未就绪，无法注册快捷键", settingsStatusError)
+		settingsMessageBox(s.hwnd, "主窗口未就绪，无法注册快捷键。", s)
+		return
+	}
+	if hotkeyCfg.enabled && hotkeyCfg.Mod == mod && hotkeyCfg.Vk == vk {
+		s.recordingSub = false
+		s.setStatus("与听写快捷键 "+hotkeyCfg.Key+" 冲突", settingsStatusError)
+		settingsMessageBox(s.hwnd, fmt.Sprintf("快捷键 %s 已用于语音听写，请选择其他组合。", name), s)
+		return
+	}
+	oldCfg := s.subCfg
+	if strings.TrimSpace(oldCfg.Hotkey) == "" {
+		oldCfg = store.DefaultSubtitleConfig()
+	}
+	oldMod, oldVk, _, oldErr := ParseHotkey(oldCfg.Hotkey)
+	if oldErr != nil {
+		oldMod, oldVk, _, _ = ParseHotkey(store.DefaultSubtitleHotkey)
+	}
+	oldKey := oldCfg.Hotkey
+
+	procSettingsUnregisterHotKey.Call(a.hwnd, hotkeyIDSubtitle)
+	r, _, _ := procSettingsRegisterHotKey.Call(a.hwnd, hotkeyIDSubtitle, mod, vk)
+	if r == 0 {
+		if oldErr == nil {
+			if rr, _, _ := procSettingsRegisterHotKey.Call(a.hwnd, hotkeyIDSubtitle, oldMod, oldVk); rr == 0 {
+				log.Printf("[SETTINGS] restore subtitle hotkey %s failed", oldKey)
+			}
+		}
+		log.Printf("[SETTINGS] register subtitle hotkey %s failed", name)
+		s.recordingSub = false
+		s.setStatus("注册失败，已恢复原字幕快捷键 "+oldKey, settingsStatusError)
+		settingsMessageBox(s.hwnd, fmt.Sprintf("无法注册字幕快捷键 %s（可能已被其他程序占用）。\n已恢复原字幕快捷键 %s。", name, oldKey), s)
+		return
+	}
+	newCfg := oldCfg
+	newCfg.Hotkey = name
+	newCfg = store.NormalizeSubtitleConfig(newCfg)
+	if err := store.SaveSubtitleConfig(newCfg); err != nil {
+		procSettingsUnregisterHotKey.Call(a.hwnd, hotkeyIDSubtitle)
+		if oldErr == nil {
+			procSettingsRegisterHotKey.Call(a.hwnd, hotkeyIDSubtitle, oldMod, oldVk)
+		}
+		log.Printf("[SETTINGS] save subtitle hotkey %s failed: %v", name, err)
+		s.recordingSub = false
+		s.setStatus("保存失败，已恢复原字幕快捷键 "+oldKey, settingsStatusError)
+		settingsMessageBox(s.hwnd, fmt.Sprintf("保存字幕快捷键失败：\n%v\n已恢复原字幕快捷键 %s。", err, oldKey), s)
+		return
+	}
+	s.subCfg = newCfg
+	a.subtitleHotkeyRegistered = true
+	a.setSubtitleConfig(newCfg)
+	a.updateTrayIcon()
+	log.Printf("[SETTINGS] subtitle hotkey changed to %s", name)
+	s.recordingSub = false
+	s.setStatus("已保存字幕快捷键 "+name, settingsStatusSuccess)
 }
 
 // ---- Window plumbing ----
@@ -1166,9 +1518,14 @@ func newSettingsState(a *App) *settingsState {
 	if dpi < 96 {
 		dpi = 96
 	}
+	subCfg := store.DefaultSubtitleConfig()
+	if a != nil {
+		subCfg = a.subtitleConfig()
+	}
 	s := &settingsState{
 		app:         a,
 		dpi:         dpi,
+		subCfg:      subCfg,
 		statusLevel: settingsStatusNeutral,
 	}
 	s.initPalette()
@@ -1413,7 +1770,7 @@ func settingsWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case settingsWMKeyDown, settingsWMSysKeyDown:
-		if s.recording {
+		if s.recording || s.recordingSub {
 			s.handleKey(uintptr(wParam), lParam)
 			return 0
 		}
@@ -1423,7 +1780,7 @@ func settingsWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 
 	case settingsWMSysChar:
-		if s.recording {
+		if s.recording || s.recordingSub {
 			return 0
 		}
 
@@ -1502,12 +1859,38 @@ func (a *App) showStatusDialog() {
 		}
 	}
 
+	subHotkey := a.subtitleHotkeyKey()
+	subCfg := a.subtitleConfig()
+	inputDevice := "系统默认"
+	if devices, err := mic.ListDevices(); err != nil {
+		log.Printf("[STATUS] list input devices failed: %v", err)
+	} else {
+		preferred := mic.PreferredDeviceID()
+		for _, d := range devices {
+			name := strings.TrimSpace(d.Name)
+			if name == "" {
+				continue
+			}
+			if preferred != 0 && preferred != mic.DefaultDeviceID {
+				if d.ID == preferred {
+					inputDevice = name
+					break
+				}
+			} else if d.IsDefault {
+				inputDevice = name + "（系统默认）"
+				break
+			}
+		}
+	}
 	text := fmt.Sprintf(
-		"当前快捷键：%s\n开机启动：%s\nDeviceID：%s\nToken：%s\n\n"+
+		"当前快捷键：%s\n字幕快捷键：%s\n麦克风输入：%s\n开机启动：%s\nDeviceID：%s\nToken：%s\n\n"+
+			"实时字幕：字号 %d px / %d 行 / 不透明度 %d%% / 宽度 %d px\n"+
+			"语言模式：自动识别中文（含方言口音）/英文/中英混输，无需切换；不支持日语、韩语等\n\n"+
 			"调试日志：默认不写文件\n"+
 			"设置环境变量 DOUBAOIME_DEBUG=1 后写入：\n"+
 			"%%TEMP%%\\doubaoime-debug.log",
-		hotkey, autostart, deviceID, tokenState,
+		hotkey, subHotkey, inputDevice, autostart, deviceID, tokenState,
+		subCfg.FontSize, subCfg.Lines, subCfg.Opacity, subCfg.Width,
 	)
 	title := settingsUTF16Ptr("豆包语音输入 - 状态")
 	body := settingsUTF16Ptr(text)

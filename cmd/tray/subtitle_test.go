@@ -1,0 +1,234 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestTailWindow(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		max  int
+		want string
+	}{
+		{"empty", "", 400, ""},
+		{"short ascii", "hello", 10, "hello"},
+		{"exact", "hello", 5, "hello"},
+		{"truncate ascii", "hello world", 5, "world"},
+		{"truncate chinese", "今天我们一起去公园散步", 4, "公园散步"},
+		{"mixed runes", "abc中文def", 5, "中文def"},
+		{"zero limit", "中文", 0, ""},
+		{"negative limit", "中文", -1, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tailWindow(tc.text, tc.max); got != tc.want {
+				t.Fatalf("tailWindow(%q, %d) = %q, want %q", tc.text, tc.max, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMergeSegmentText(t *testing.T) {
+	tests := []struct {
+		name string
+		prev string
+		next string
+		want string
+	}{
+		{"empty prev", "", "你好", "你好"},
+		{"empty next", "你好", "", "你好"},
+		{"no overlap", "今天天气", "很好", "今天天气很好"},
+		{"suffix prefix overlap", "今天天气很好", "很好，我们去公园", "今天天气很好，我们去公园"},
+		{"whole duplicate", "你好世界", "你好世界", "你好世界"},
+		{"next is suffix duplicate", "你好世界", "世界", "你好世界"},
+		{"prev is prefix of next", "你好", "你好世界", "你好世界"},
+		{"single rune overlap", "好的", "的确如此", "好的确如此"},
+		{"english overlap", "hello world", "world peace", "hello world peace"},
+		{"overlap in middle", "abc", "bcd", "abcd"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mergeSegmentText(tc.prev, tc.next); got != tc.want {
+				t.Fatalf("mergeSegmentText(%q, %q) = %q, want %q", tc.prev, tc.next, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubtitleTextBufferReplaceAndMerge(t *testing.T) {
+	var b subtitleTextBuffer
+
+	// 同一会话中间结果整体替换，不是增量追加。
+	if got := b.setSegment("你好"); got != "你好" {
+		t.Fatalf("first segment = %q", got)
+	}
+	if got := b.setSegment("你好世界"); got != "你好世界" {
+		t.Fatalf("interim replace = %q", got)
+	}
+	// 服务端标点修正也整体替换。
+	if got := b.setSegment("你好，世界。"); got != "你好，世界。" {
+		t.Fatalf("interim correction = %q", got)
+	}
+	if got := b.commitSegment(""); got != "你好，世界。" {
+		t.Fatalf("commit = %q", got)
+	}
+	if b.segment != "" {
+		t.Fatalf("segment should be cleared after commit, got %q", b.segment)
+	}
+
+	// 新会话重叠回放：前缀与已提交后缀重叠部分去重。
+	if got := b.setSegment("世界。我们"); got != "你好，世界。我们" {
+		t.Fatalf("overlap display = %q", got)
+	}
+	if got := b.setSegment("世界。我们出发吧。"); got != "你好，世界。我们出发吧。" {
+		t.Fatalf("overlap continuation = %q", got)
+	}
+	if got := b.commitSegment(""); got != "你好，世界。我们出发吧。" {
+		t.Fatalf("second commit = %q", got)
+	}
+
+	// 短超时 FinishSession 返回累计修正终稿时覆盖当前段再合并。
+	if got := b.setSegment("我们出发吧。天气"); got != "你好，世界。我们出发吧。天气" {
+		t.Fatalf("third segment = %q", got)
+	}
+	// 终稿在重叠边界处修正了标点（。 -> ，），仍应替换而非重复整段。
+	if got := b.commitSegment("我们出发吧，天气很好。"); got != "你好，世界。我们出发吧，天气很好。" {
+		t.Fatalf("override commit = %q", got)
+	}
+	if got := b.full(); got != "你好，世界。我们出发吧，天气很好。" {
+		t.Fatalf("full after commit = %q", got)
+	}
+
+	b.reset()
+	if b.full() != "" {
+		t.Fatalf("reset failed: %q", b.full())
+	}
+}
+
+func TestPickFinishSegmentText(t *testing.T) {
+	tests := []struct {
+		name    string
+		current string
+		raw     string
+		want    string
+	}{
+		{"empty raw keeps current", "你好", "", "你好"},
+		{"empty current uses raw", "", "你好世界", "你好世界"},
+		{"cumulative extends", "你好世界", "你好世界。", "你好世界。"},
+		{"cumulative punctuation prefix", "你好世界", "你好，世界。", "你好，世界。"},
+		{"multiple cumulative finals", "你好", "你好\n你好世界", "你好世界"},
+		{"blank tail lines ignored", "你好", "你好\n\n", "你好"},
+		{"incremental fallback merge", "你好世界", "我们走吧", "你好世界我们走吧"},
+		{"shorter duplicate keeps current", "你好世界", "世界", "你好世界"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pickFinishSegmentText(tc.current, tc.raw); got != tc.want {
+				t.Fatalf("pickFinishSegmentText(%q, %q) = %q, want %q", tc.current, tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluateSubtitleRotation(t *testing.T) {
+	p := defaultSubtitleRotationPolicy
+	tests := []struct {
+		name       string
+		in         subtitleRotationInput
+		wantRotate bool
+	}{
+		{"before min interval", subtitleRotationInput{Elapsed: 59 * time.Second, SegmentRunes: 200, GotFinal: true, SilenceHeld: true}, false},
+		{"soft text with silence", subtitleRotationInput{Elapsed: 60 * time.Second, SegmentRunes: 200, SilenceHeld: true}, true},
+		{"soft text with final", subtitleRotationInput{Elapsed: 60 * time.Second, SegmentRunes: 200, GotFinal: true}, true},
+		{"soft text no boundary", subtitleRotationInput{Elapsed: 90 * time.Second, SegmentRunes: 200}, false},
+		{"min interval but low text", subtitleRotationInput{Elapsed: 90 * time.Second, SegmentRunes: 100, GotFinal: true, SilenceHeld: true}, false},
+		{"hard duration", subtitleRotationInput{Elapsed: 120 * time.Second, SegmentRunes: 10}, true},
+		{"hard text", subtitleRotationInput{Elapsed: 60 * time.Second, SegmentRunes: 300}, true},
+		{"hard text before min", subtitleRotationInput{Elapsed: 30 * time.Second, SegmentRunes: 300}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evaluateSubtitleRotation(tc.in, p)
+			if got.Rotate != tc.wantRotate {
+				t.Fatalf("rotate = %v (%s), want %v", got.Rotate, got.Reason, tc.wantRotate)
+			}
+		})
+	}
+}
+
+func TestSilenceTrackerHysteresis(t *testing.T) {
+	var s silenceTracker
+	t0 := time.Unix(100, 0)
+
+	// 短于 650ms 的安静不算稳定静音点。
+	s.update(0.01, t0)
+	s.update(0.02, t0.Add(300*time.Millisecond))
+	if s.heldNow() {
+		t.Fatal("held too early")
+	}
+	s.update(0.04, t0.Add(500*time.Millisecond)) // 滞回区间内仍保持静音
+	s.update(0.03, t0.Add(660*time.Millisecond))
+	if !s.heldNow() {
+		t.Fatal("expected held after 650ms within hysteresis band")
+	}
+	// 高电平退出静音并重置计时。
+	s.update(0.07, t0.Add(700*time.Millisecond))
+	if s.heldNow() {
+		t.Fatal("expected reset after loud level")
+	}
+	s.update(0.01, t0.Add(800*time.Millisecond))
+	s.update(0.01, t0.Add(1200*time.Millisecond))
+	if s.heldNow() {
+		t.Fatal("held after reset too early")
+	}
+	s.update(0.02, t0.Add(1460*time.Millisecond))
+	if !s.heldNow() {
+		t.Fatal("expected held after new quiet period")
+	}
+}
+
+func TestSubtitleRetryBackoff(t *testing.T) {
+	want := []time.Duration{
+		200 * time.Millisecond,
+		200 * time.Millisecond,
+		500 * time.Millisecond,
+		time.Second,
+		2 * time.Second,
+		3 * time.Second,
+		3 * time.Second,
+	}
+	for attempt, w := range want {
+		if got := subtitleRetryBackoff(attempt); got != w {
+			t.Fatalf("attempt %d: got %v want %v", attempt, got, w)
+		}
+	}
+}
+
+func TestSubtitleReplayStart(t *testing.T) {
+	if got := subtitleReplayStart(1000, 100, 100); got != 900 {
+		t.Fatalf("normal replay start = %d, want 900", got)
+	}
+	if got := subtitleReplayStart(150, 100, 100); got != 100 {
+		t.Fatalf("clamped replay start = %d, want 100", got)
+	}
+	if got := subtitleReplayStart(20, 5, 100); got != 5 {
+		t.Fatalf("clamp below oldest = %d, want 5", got)
+	}
+}
+
+func TestTailWindowDoesNotSplitUTF8(t *testing.T) {
+	text := strings.Repeat("汉", 500) + "tail"
+	got := tailWindow(text, 400)
+	if len([]rune(got)) != 400 {
+		t.Fatalf("rune len = %d, want 400", len([]rune(got)))
+	}
+	if !strings.HasSuffix(got, "tail") {
+		t.Fatalf("tail missing: %q", got)
+	}
+	if !strings.HasPrefix(got, "汉") {
+		t.Fatalf("unexpected prefix")
+	}
+}

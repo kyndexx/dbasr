@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -121,15 +122,32 @@ func (c *Capture) Start() error {
 	}
 	wf.nAvgBytesPerSec = wf.nSamplesPerSec * uint32(wf.nBlockAlign)
 
-	ret, _, _ := procWaveInOpen.Call(
-		uintptr(unsafe.Pointer(&c.waveIn)),
-		WAVE_MAPPER,
-		uintptr(unsafe.Pointer(&wf)),
-		uintptr(c.event),
-		0,
-		CALLBACK_EVENT,
-	)
+	open := func(deviceID uintptr) uintptr {
+		c.waveIn = 0
+		r, _, _ := procWaveInOpen.Call(
+			uintptr(unsafe.Pointer(&c.waveIn)),
+			deviceID,
+			uintptr(unsafe.Pointer(&wf)),
+			uintptr(c.event),
+			0,
+			CALLBACK_EVENT,
+		)
+		return r
+	}
+
+	preferred := PreferredDeviceID()
+	var ret uintptr
+	if preferred == DefaultDeviceID || preferred == 0 {
+		ret = open(WAVE_MAPPER)
+	} else {
+		ret = open(uintptr(preferred))
+		if ret != MMSYSERR_NOERROR {
+			log.Printf("[MIC] waveInOpen preferred device %d failed: err=%d, falling back to system default", preferred, ret)
+			ret = open(WAVE_MAPPER)
+		}
+	}
 	if ret != MMSYSERR_NOERROR {
+		c.waveIn = 0
 		procCloseHandle.Call(uintptr(c.event))
 		c.event = 0
 		return fmt.Errorf("waveInOpen: err=%d", ret)

@@ -16,7 +16,7 @@ func (a *App) ensureOverlayWindow() {
 		return
 	}
 	a.recreateFonts()
-	lay := a.overlayLayout()
+	lay := a.overlayLayoutFor(false)
 	exStyle := uintptr(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT)
 	cls := utf16Ptr("DoubaoIMEOverlay")
 	hwnd, _, _ := procCreateWindowExW.Call(
@@ -40,14 +40,7 @@ func (a *App) ensureOverlayWindow() {
 	// 32bpp 预乘 alpha 的软件磨砂玻璃渲染兜底，旧系统亦可正常显示。
 }
 
-func (a *App) positionOverlay(anchor uintptr) {
-	if a.overHwnd == 0 {
-		return
-	}
-	lay := a.overlayLayout()
-	winW := lay.winW
-	winH := lay.winH
-
+func workAreaForAnchor(anchor uintptr) RECT {
 	var work RECT
 	var mon uintptr
 	if anchor != 0 {
@@ -67,20 +60,70 @@ func (a *App) positionOverlay(anchor uintptr) {
 		sh := getSystemMetrics(1)
 		work = RECT{0, 0, int32(sw), int32(sh)}
 	}
+	return work
+}
 
+func (a *App) defaultBottomCenterPos(work RECT, lay overlayLayout) (int32, int32) {
 	bottomMargin := a.scale(52)
-	x := work.Left + (work.Right-work.Left-winW)/2
+	x := work.Left + (work.Right-work.Left-lay.winW)/2
 	visualBottom := work.Bottom - bottomMargin
-	y := visualBottom - (winH - lay.shadowPad)
+	y := visualBottom - (lay.winH - lay.shadowPad)
 	minY := work.Top + a.scale(8)
 	if y < minY {
 		y = minY
 	}
-	if a.overW == winW && a.overH == winH && a.overX == x && a.overY == y && a.overAnchor == anchor {
+	return x, y
+}
+
+func (a *App) syncOverlayExStyle(st OverlayState) {
+	if a.overHwnd == 0 {
+		return
+	}
+	ex := uintptr(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED)
+	passThrough := true
+	if st.Subtitle {
+		passThrough = a.subtitleConfig().ClickThrough
+	}
+	if passThrough {
+		ex |= WS_EX_TRANSPARENT
+	}
+	gwlExStyle := ^uintptr(19) // GWL_EXSTYLE = -20
+	old, _, _ := procGetWindowLongW.Call(a.overHwnd, gwlExStyle)
+	if old != ex {
+		procSetWindowLongW.Call(a.overHwnd, gwlExStyle, ex)
+	}
+}
+
+func (a *App) positionOverlay(st OverlayState) {
+	if a.overHwnd == 0 {
+		return
+	}
+	lay := a.overlayLayoutFor(st.Subtitle)
+	winW := lay.winW
+	winH := lay.winH
+
+	var x, y int32
+	if st.Subtitle {
+		cfg := a.subtitleConfig()
+		if cfg.HasCustomPos {
+			x, y = a.clampSubtitlePos(int32(cfg.PosX), int32(cfg.PosY), winW, winH)
+		} else {
+			work := workAreaForAnchor(st.Anchor)
+			x, y = a.defaultBottomCenterPos(work, lay)
+			x, y = clampPosInWork(work, x, y, winW, winH)
+		}
+	} else {
+		work := workAreaForAnchor(st.Anchor)
+		x, y = a.defaultBottomCenterPos(work, lay)
+	}
+
+	if a.overW == winW && a.overH == winH && a.overX == x && a.overY == y &&
+		a.overAnchor == st.Anchor && a.overSubtitle == st.Subtitle {
 		return
 	}
 	procSetWindowPos.Call(a.overHwnd, HWND_TOPMOST, uintptr(x), uintptr(y), uintptr(winW), uintptr(winH), SWP_NOACTIVATE)
-	a.overAnchor = anchor
+	a.overAnchor = st.Anchor
+	a.overSubtitle = st.Subtitle
 	a.overX, a.overY, a.overW, a.overH = x, y, winW, winH
 }
 
@@ -99,11 +142,13 @@ func (a *App) handleOverlayUpdate() {
 		return
 	}
 
+	a.syncOverlayExStyle(st)
 	wasVisible := a.overVisible
-	a.positionOverlay(st.Anchor)
+	a.positionOverlay(st)
 	procShowWindow.Call(a.overHwnd, SW_SHOW)
 	procSetWindowPos.Call(a.overHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)
 	a.overVisible = true
+	a.overSubtitle = st.Subtitle
 
 	prevLevel := a.overLevel
 	if !wasVisible {
@@ -116,26 +161,36 @@ func (a *App) handleOverlayUpdate() {
 	}
 	if st.Level != prevLevel {
 		now := time.Now()
-		switch st.Level {
-		case OverlayRecording:
-			a.recTiming = true
-			a.recStart = now
-			a.recEnd = time.Time{}
-			a.lastDurationSec = -1
-			a.resetWaveform()
-		case OverlayWorking:
-			if prevLevel == OverlayRecording && a.recTiming {
-				a.recEnd = now
-			} else {
-				a.recTiming = false
-				a.recStart = time.Time{}
-				a.recEnd = time.Time{}
-			}
-		default:
+		if st.Subtitle {
 			a.recTiming = false
 			a.recStart = time.Time{}
 			a.recEnd = time.Time{}
 			a.lastDurationSec = -1
+			if st.Level == OverlayRecording {
+				a.resetWaveform()
+			}
+		} else {
+			switch st.Level {
+			case OverlayRecording:
+				a.recTiming = true
+				a.recStart = now
+				a.recEnd = time.Time{}
+				a.lastDurationSec = -1
+				a.resetWaveform()
+			case OverlayWorking:
+				if prevLevel == OverlayRecording && a.recTiming {
+					a.recEnd = now
+				} else {
+					a.recTiming = false
+					a.recStart = time.Time{}
+					a.recEnd = time.Time{}
+				}
+			default:
+				a.recTiming = false
+				a.recStart = time.Time{}
+				a.recEnd = time.Time{}
+				a.lastDurationSec = -1
+			}
 		}
 		a.overLevel = st.Level
 	}
@@ -145,23 +200,30 @@ func (a *App) handleOverlayUpdate() {
 }
 
 func (a *App) updateOverlayContent(st OverlayState, reset bool) {
-	lay := a.overlayLayout()
-	body := normalizeOverlayText(st.Text)
+	lay := a.overlayLayoutFor(st.Subtitle)
+	body := subtitleDisplayText(st, lay)
 	targetH := lay.compactH
 	maxScroll := 0.0
 	var contentH int32
+	baseV := float64(2 * lay.padV)
+	if lay.subtitle {
+		baseV += float64(lay.headerH + lay.headerGap)
+	}
 	if body != "" {
 		a.ensureMainMask(body, lay)
 		if a.mainMask != nil {
 			contentH = int32(a.mainMask.h)
-			targetH = float64(contentH) + float64(2*lay.padV)
+			targetH = float64(contentH) + baseV
 			if targetH < lay.compactH {
 				targetH = lay.compactH
 			}
 			if targetH > lay.maxCardH {
 				targetH = lay.maxCardH
 			}
-			maxView := lay.maxCardH - float64(2*lay.padV)
+			maxView := lay.maxCardH - baseV
+			if maxView < 1 {
+				maxView = 1
+			}
 			if float64(contentH) > maxView {
 				maxScroll = float64(contentH) - maxView
 			}
@@ -198,7 +260,12 @@ func (a *App) updateOverlayContent(st OverlayState, reset bool) {
 
 func (a *App) resetOverlayRuntime() {
 	a.stopAnimTimer()
+	if a.dragActive {
+		procReleaseCapture.Call()
+	}
 	a.overVisible = false
+	a.overSubtitle = false
+	a.dragActive = false
 	a.overLevel = OverlayPreparing
 	a.recTiming = false
 	a.recStart = time.Time{}
@@ -351,7 +418,58 @@ func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) u
 	case WM_ERASEBKGND:
 		return 1
 	case WM_NCHITTEST:
+		if a.overSubtitle {
+			if a.subtitleConfig().ClickThrough {
+				return ^uintptr(0) // HTTRANSPARENT
+			}
+			return HTCLIENT
+		}
 		return ^uintptr(0) // HTTRANSPARENT
+	case WM_MOUSEACTIVATE:
+		if a.overSubtitle {
+			return MA_NOACTIVATE
+		}
+	case WM_LBUTTONDOWN:
+		if a.overSubtitle {
+			if a.subtitleDragAllowed() {
+				var pt POINT
+				procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+				a.dragActive = true
+				a.dragStartCursor = pt
+				a.dragStartX = a.overX
+				a.dragStartY = a.overY
+				procSetCapture.Call(hwnd)
+			}
+			return 0
+		}
+	case WM_MOUSEMOVE:
+		if a.overSubtitle && a.dragActive {
+			var pt POINT
+			procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			nx := a.dragStartX + (pt.X - a.dragStartCursor.X)
+			ny := a.dragStartY + (pt.Y - a.dragStartCursor.Y)
+			procSetWindowPos.Call(hwnd, 0, uintptr(nx), uintptr(ny), 0, 0, SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)
+			a.overX, a.overY = nx, ny
+			return 0
+		}
+	case WM_LBUTTONUP:
+		if a.overSubtitle {
+			wasDrag := a.dragActive
+			a.dragActive = false
+			procReleaseCapture.Call()
+			if wasDrag {
+				nx, ny := a.clampSubtitlePos(a.overX, a.overY, a.overW, a.overH)
+				if nx != a.overX || ny != a.overY {
+					procSetWindowPos.Call(hwnd, 0, uintptr(nx), uintptr(ny), 0, 0, SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)
+					a.overX, a.overY = nx, ny
+				}
+				a.saveSubtitlePosition(a.overX, a.overY)
+			}
+			return 0
+		}
+	case WM_CAPTURECHANGED:
+		a.dragActive = false
+		return 0
 	case WM_TIMER:
 		if wParam == uintptr(timerIDAnim) {
 			a.tickAnim()
@@ -366,20 +484,18 @@ func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) u
 			a.overAnchor = ^uintptr(0)
 			a.overW = -1
 			a.overH = -1
-			lay := a.overlayLayout()
+			a.mu.Lock()
+			st := a.overlay
+			a.mu.Unlock()
+			lay := a.overlayLayoutFor(st.Subtitle)
 			procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(lay.winW), uintptr(lay.winH), SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE)
-			if a.overVisible {
-				a.mu.Lock()
-				st := a.overlay
-				a.mu.Unlock()
-				if st.Visible {
-					a.positionOverlay(st.Anchor)
-					if a.overLevel == OverlayRecording {
-						a.resetWaveform()
-					}
-					a.updateOverlayContent(st, true)
-					a.renderOverlay()
+			if a.overVisible && st.Visible {
+				a.positionOverlay(st)
+				if a.overLevel == OverlayRecording {
+					a.resetWaveform()
 				}
+				a.updateOverlayContent(st, true)
+				a.renderOverlay()
 			}
 		}
 		return 0
@@ -395,6 +511,8 @@ func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) u
 func (a *App) cleanupUI() {
 	a.stopAnimTimer()
 	a.overVisible = false
+	a.overSubtitle = false
+	a.dragActive = false
 	if a.overHwnd != 0 {
 		procDestroyWindow.Call(a.overHwnd)
 		a.overHwnd = 0

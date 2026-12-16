@@ -1,0 +1,987 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"online_asr_go/asr"
+	"online_asr_go/mic"
+	"online_asr_go/sami"
+	"online_asr_go/tray"
+)
+
+const (
+	subtitleStatusListening    = "实时字幕 · 聆听中"
+	subtitleStatusReconnecting = "网络波动，正在重连…"
+	subtitleStatusStopped      = "已停止"
+	subtitleStatusMicError     = "麦克风异常"
+	subtitleStatusInitError    = "初始化失败"
+
+	// 悬浮窗正文只渲染最近一小段，完整文本另行同步给托盘“复制全部字幕”。
+	subtitleTailRunes = 400
+
+	// 轮换/重连后回退发送的历史帧数（每帧 20ms，100 帧 = 2 秒），
+	// 配合跨段文本前后缀重叠去重，避免切点丢字或重复。
+	subtitleReplayFrames        = 100
+	subtitleReplayFrameInterval = 5 * time.Millisecond
+	subtitleFinishTimeout       = 3000 * time.Millisecond
+	subtitleSendStallTimeout    = 6 * time.Second
+	subtitleStableConnDuration  = 5 * time.Second
+)
+
+// subtitleRetryBackoff 返回字幕模式第 attempt 次重连前的等待时间：
+// 200ms -> 500ms -> 1s -> 2s -> 3s 封顶，无限重试。
+func subtitleRetryBackoff(attempt int) time.Duration {
+	switch {
+	case attempt <= 1:
+		return 200 * time.Millisecond
+	case attempt == 2:
+		return 500 * time.Millisecond
+	case attempt == 3:
+		return time.Second
+	case attempt == 4:
+		return 2 * time.Second
+	default:
+		return 3 * time.Second
+	}
+}
+
+// tailWindow 返回 text 末尾最多 maxRunes 个 Unicode 字符。
+// 从末尾反向解码，长文本下也只处理尾部窗口大小。
+func tailWindow(text string, maxRunes int) string {
+	if text == "" || maxRunes <= 0 {
+		return ""
+	}
+	if len(text) <= maxRunes {
+		// 字节数不大于 maxRunes 时，字符数必然也不超过 maxRunes。
+		return text
+	}
+	count := 0
+	i := len(text)
+	for i > 0 && count < maxRunes {
+		_, size := utf8.DecodeLastRuneInString(text[:i])
+		if size <= 0 {
+			size = 1
+		}
+		i -= size
+		count++
+	}
+	return text[i:]
+}
+
+const maxMergeOverlapRunes = 512
+
+// suffixRunes 返回 s 末尾最多 max 个 Unicode 字符，从末尾反向扫描。
+func suffixRunes(s string, max int) []rune {
+	if max <= 0 || s == "" {
+		return nil
+	}
+	end := len(s)
+	rev := make([]rune, 0, max)
+	for len(rev) < max && end > 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:end])
+		if size <= 0 {
+			size = 1
+		}
+		end -= size
+		rev = append(rev, r)
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
+}
+
+// overlapSuffixPrefix 返回 prev 后缀与 next 前缀的最大重叠 rune 数，
+// 以及 next 跳过该重叠部分后的字节偏移。
+func overlapSuffixPrefix(prev, next string) (n int, nextByte int) {
+	if prev == "" || next == "" {
+		return 0, 0
+	}
+	pr := suffixRunes(prev, maxMergeOverlapRunes)
+	if len(pr) == 0 {
+		return 0, 0
+	}
+	nr := make([]rune, 0, len(pr))
+	offsets := make([]int, 1, len(pr)+1) // offsets[n] 是跳过 n 个 rune 后的字节偏移
+	for i := 0; i < len(next) && len(nr) < len(pr); {
+		r, size := utf8.DecodeRuneInString(next[i:])
+		if size <= 0 {
+			size = 1
+		}
+		nr = append(nr, r)
+		i += size
+		offsets = append(offsets, i)
+	}
+	maxOverlap := len(pr)
+	if len(nr) < maxOverlap {
+		maxOverlap = len(nr)
+	}
+	for n := maxOverlap; n >= 1; n-- {
+		match := true
+		start := len(pr) - n
+		for i := 0; i < n; i++ {
+			if pr[start+i] != nr[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return n, offsets[n]
+		}
+	}
+	return 0, 0
+}
+
+// mergeSegmentText 将新一段文本 next 合并到已有文本 prev 后，检测
+// prev 后缀与 next 前缀的重叠并去掉重复部分。按 rune 比较，避免切坏 UTF-8。
+func mergeSegmentText(prev, next string) string {
+	if prev == "" {
+		return next
+	}
+	if next == "" {
+		return prev
+	}
+	if n, off := overlapSuffixPrefix(prev, next); n > 0 {
+		return prev + next[off:]
+	}
+	return prev + next
+}
+
+func trimSuffixRunes(s string, n int) string {
+	if n <= 0 || s == "" {
+		return s
+	}
+	end := len(s)
+	for n > 0 && end > 0 {
+		_, size := utf8.DecodeLastRuneInString(s[:end])
+		if size <= 0 {
+			size = 1
+		}
+		end -= size
+		n--
+	}
+	return s[:end]
+}
+
+// subtitleTextBuffer 维护完整字幕文本：
+//   - segment 是当前服务端会话 results[0] 的最新累计文本，每次用整体替换；
+//   - committed 是已经结束/轮换过的历史段合并结果。
+//
+// 显示/复制用的完整文本 = mergeSegmentText(committed, segment)，
+// 跨段或重连重叠回放时通过前后缀去重避免重复。
+type subtitleTextBuffer struct {
+	committed string
+	segment   string
+}
+
+func (b *subtitleTextBuffer) setSegment(text string) string {
+	b.segment = text
+	return b.full()
+}
+
+func (b *subtitleTextBuffer) full() string {
+	return mergeSegmentText(b.committed, b.segment)
+}
+
+// commitSegment 把当前段合并进 committed 并清空 segment。
+// override 非空时用 override 作为本段最终文本（来自短超时 FinishSession）。
+// 若当前段此前已与 committed 后缀重叠，override 是对当前段的累计修正，
+// 先剥离 committed 中旧的被重叠后缀再合并 override，避免标点修正导致重复。
+func (b *subtitleTextBuffer) commitSegment(override string) string {
+	seg := b.segment
+	if override != "" {
+		if seg != "" {
+			if k, _ := overlapSuffixPrefix(b.committed, seg); k > 0 {
+				base := trimSuffixRunes(b.committed, k)
+				b.committed = mergeSegmentText(base, override)
+				b.segment = ""
+				return b.committed
+			}
+		}
+		seg = override
+	}
+	if seg != "" {
+		b.committed = mergeSegmentText(b.committed, seg)
+	}
+	b.segment = ""
+	return b.committed
+}
+
+func (b *subtitleTextBuffer) reset() {
+	b.committed = ""
+	b.segment = ""
+}
+
+func (b *subtitleTextBuffer) segmentRunes() int {
+	return utf8.RuneCountInString(b.segment)
+}
+
+// pickFinishSegmentText 从短超时 FinishSession 的返回文本中挑选当前段最终文本。
+// FinishSession 可能把同一会话的多个累计终稿用换行拼接，取最后一条非空行；
+// 如果看起来是累计修正则整体替换，否则按增量合并避免丢字。
+func pickFinishSegmentText(current, raw string) string {
+	if raw == "" {
+		return current
+	}
+	latest := raw
+	if strings.ContainsRune(raw, '\n') {
+		lines := strings.Split(raw, "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			if strings.TrimSpace(lines[i]) != "" {
+				latest = lines[i]
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(latest) == "" {
+		return current
+	}
+	if current == "" || latest == current {
+		return latest
+	}
+	if strings.HasPrefix(latest, current) || strings.HasPrefix(current, latest) {
+		return latest
+	}
+	if commonPrefixRunes(current, latest) >= 2 {
+		return latest
+	}
+	return mergeSegmentText(current, latest)
+}
+
+func commonPrefixRunes(a, b string) int {
+	ar := []rune(a)
+	br := []rune(b)
+	n := len(ar)
+	if len(br) < n {
+		n = len(br)
+	}
+	i := 0
+	for i < n && ar[i] == br[i] {
+		i++
+	}
+	return i
+}
+
+// subtitleRotationPolicy 定义实时字幕长时运行的会话轮换阈值。
+type subtitleRotationPolicy struct {
+	MinInterval     time.Duration
+	HardMaxDuration time.Duration
+	SoftTextRunes   int
+	HardTextRunes   int
+}
+
+var defaultSubtitleRotationPolicy = subtitleRotationPolicy{
+	MinInterval:     60 * time.Second,
+	HardMaxDuration: 120 * time.Second,
+	SoftTextRunes:   160,
+	HardTextRunes:   300,
+}
+
+type subtitleRotationInput struct {
+	Elapsed      time.Duration
+	SegmentRunes int
+	GotFinal     bool
+	SilenceHeld  bool
+}
+
+type subtitleRotationDecision struct {
+	Rotate bool
+	Reason string
+}
+
+func evaluateSubtitleRotation(in subtitleRotationInput, p subtitleRotationPolicy) subtitleRotationDecision {
+	if in.Elapsed >= p.HardMaxDuration {
+		return subtitleRotationDecision{Rotate: true, Reason: "hard-duration"}
+	}
+	if in.SegmentRunes >= p.HardTextRunes {
+		return subtitleRotationDecision{Rotate: true, Reason: "hard-text"}
+	}
+	if in.Elapsed >= p.MinInterval && in.SegmentRunes >= p.SoftTextRunes && (in.GotFinal || in.SilenceHeld) {
+		if in.GotFinal {
+			return subtitleRotationDecision{Rotate: true, Reason: "soft-text-final"}
+		}
+		return subtitleRotationDecision{Rotate: true, Reason: "soft-text-silence"}
+	}
+	return subtitleRotationDecision{}
+}
+
+const (
+	subtitleSilenceEnterLevel = 0.02
+	subtitleSilenceExitLevel  = 0.06
+	subtitleSilenceHold       = 650 * time.Millisecond
+)
+
+// silenceTracker 用 pcmLevel 做滞回判断：低于 enter 进入静音，
+// 高于 exit 才退出静音；连续静音达到 hold 才算稳定静音点。
+type silenceTracker struct {
+	inSilence bool
+	since     time.Time
+	held      bool
+}
+
+func (s *silenceTracker) update(level float64, now time.Time) {
+	if !s.inSilence {
+		if level <= subtitleSilenceEnterLevel {
+			s.inSilence = true
+			s.since = now
+			s.held = false
+		}
+		return
+	}
+	if level >= subtitleSilenceExitLevel {
+		s.inSilence = false
+		s.held = false
+		return
+	}
+	if !s.held && now.Sub(s.since) >= subtitleSilenceHold {
+		s.held = true
+	}
+}
+
+func (s *silenceTracker) heldNow() bool {
+	return s.inSilence && s.held
+}
+
+func subtitleReplayStart(boundary, oldest int64, replayFrames int) int64 {
+	start := boundary - int64(replayFrames)
+	if start < oldest {
+		start = oldest
+	}
+	return start
+}
+
+// subtitleManager 管理字幕运行的启停与互斥；由 Engine.mu 串行化与听写模式的切换。
+type subtitleManager struct {
+	mu     sync.Mutex
+	run    *subtitleRun
+	active bool
+}
+
+// isBusy 表示字幕正在运行或正在清理旧会话，听写模式需要避让。
+func (m *subtitleManager) isBusy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.run != nil || m.active
+}
+
+func (m *subtitleManager) deactivate(r *subtitleRun) {
+	m.mu.Lock()
+	if m.run == r {
+		m.active = false
+	}
+	m.mu.Unlock()
+}
+
+// finishRun 清理运行引用；返回 true 表示此前仍处于 active 状态（异常退出需要复位托盘）。
+func (m *subtitleManager) finishRun(r *subtitleRun) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.run != r {
+		return false
+	}
+	wasActive := m.active
+	m.run = nil
+	m.active = false
+	return wasActive
+}
+
+// toggle 在 Engine.mu 持有时调用。active 时停止，否则启动。
+func (m *subtitleManager) toggle(eng *Engine) {
+	m.mu.Lock()
+	if m.active {
+		m.active = false
+		run := m.run
+		m.mu.Unlock()
+		if run != nil {
+			run.requestStop(subtitleStatusStopped, tray.OverlayPreparing)
+		}
+		return
+	}
+	old := m.run
+	if old != nil {
+		// 上一轮已停止但仍在短超时收尾：强制中止并等它释放共享 client。
+		old.forceAbort()
+	}
+	m.mu.Unlock()
+
+	if old != nil {
+		<-old.done
+	}
+
+	m.mu.Lock()
+	if m.active || m.run != nil {
+		m.mu.Unlock()
+		return
+	}
+	run := newSubtitleRun(eng)
+	m.run = run
+	m.active = true
+	m.mu.Unlock()
+	run.start()
+}
+
+func (eng *Engine) onSubtitleToggle() {
+	eng.mu.Lock()
+	if eng.state != stateIdle || eng.sess != nil {
+		// 听写进行中忽略字幕开关；听写的托盘 recording 状态保持不变。
+		eng.mu.Unlock()
+		return
+	}
+	eng.subtitle.toggle(eng)
+	eng.mu.Unlock()
+}
+
+type subtitleRun struct {
+	eng *Engine
+
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+
+	captureCtx     context.Context
+	captureCancel  context.CancelFunc
+	captureDone    chan struct{}
+	captureStarted atomic.Bool
+
+	hist *frameHistory
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	stopAt   atomic.Int64
+	done     chan struct{}
+
+	dropped       atomic.Uint64
+	captureFailed atomic.Bool
+
+	mu       sync.Mutex
+	text     subtitleTextBuffer
+	silence  silenceTracker
+	stopping bool
+	status   string
+	level    tray.OverlayLevel
+}
+
+func newSubtitleRun(eng *Engine) *subtitleRun {
+	ctx, cancel := context.WithCancel(context.Background())
+	stopCtx, stopCancel := context.WithCancel(ctx)
+	captureCtx, captureCancel := context.WithCancel(context.Background())
+	return &subtitleRun{
+		eng:           eng,
+		ctx:           ctx,
+		cancel:        cancel,
+		stopCtx:       stopCtx,
+		stopCancel:    stopCancel,
+		captureCtx:    captureCtx,
+		captureCancel: captureCancel,
+		captureDone:   make(chan struct{}),
+		hist:          newFrameHistory(),
+		stopCh:        make(chan struct{}),
+		done:          make(chan struct{}),
+		status:        subtitleStatusListening,
+		level:         tray.OverlayRecording,
+	}
+}
+
+func (r *subtitleRun) start() {
+	app := r.eng.app
+	app.SetSubtitleFullText("")
+	app.ShowSubtitleOverlay(subtitleStatusListening, "", tray.OverlayRecording)
+	app.SetSubtitleActive(true)
+	go r.run()
+}
+
+func (r *subtitleRun) stopRequested() bool {
+	select {
+	case <-r.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *subtitleRun) forceAbort() {
+	r.cancel()
+	r.captureCancel()
+}
+
+// requestStop 立即更新界面为停止状态并通知采集/重连/会话循环退出。
+// 若当前仍连接，会话循环会短超时 FinishSession 收尾后退出；若在重连则直接取消。
+func (r *subtitleRun) requestStop(status string, level tray.OverlayLevel) {
+	r.stopOnce.Do(func() {
+		r.stopAt.Store(time.Now().UnixNano())
+		r.mu.Lock()
+		r.stopping = true
+		r.status = status
+		r.level = level
+		full := r.text.full()
+		r.mu.Unlock()
+
+		r.captureCancel()
+		close(r.stopCh)
+		r.stopCancel()
+
+		app := r.eng.app
+		app.SetOverlayAudioLevel(0)
+		app.SetSubtitleFullText(full)
+		app.UpdateSubtitleOverlay(status, tailWindow(full, subtitleTailRunes), level)
+		app.SetSubtitleActive(false)
+	})
+}
+
+func (r *subtitleRun) setStatusIfNotStopping(status string, level tray.OverlayLevel) {
+	r.mu.Lock()
+	if r.stopping || (r.status == status && r.level == level) {
+		r.mu.Unlock()
+		return
+	}
+	r.status = status
+	r.level = level
+	r.mu.Unlock()
+	r.eng.app.SetSubtitleStatus(status, level)
+}
+
+func (r *subtitleRun) pushDisplay(full string) {
+	app := r.eng.app
+	app.SetSubtitleFullText(full)
+	app.SetSubtitleText(tailWindow(full, subtitleTailRunes))
+}
+
+func (r *subtitleRun) applySegmentResult(text string) {
+	r.mu.Lock()
+	full := r.text.setSegment(text)
+	r.mu.Unlock()
+	r.pushDisplay(full)
+	r.setStatusIfNotStopping(subtitleStatusListening, tray.OverlayRecording)
+}
+
+// commitSegment 将当前会话文本合并进完整字幕，返回更新后的完整文本。
+// override 为空时使用当前段文本。
+func (r *subtitleRun) commitSegment(override string) string {
+	r.mu.Lock()
+	full := r.text.commitSegment(override)
+	r.mu.Unlock()
+	r.pushDisplay(full)
+	return full
+}
+
+func (r *subtitleRun) currentSegment() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.text.segment
+}
+
+func (r *subtitleRun) shouldRotate(now time.Time, sessionStart time.Time, gotFinal bool) (bool, string) {
+	r.mu.Lock()
+	segRunes := r.text.segmentRunes()
+	silenceHeld := r.silence.heldNow()
+	r.mu.Unlock()
+	decision := evaluateSubtitleRotation(subtitleRotationInput{
+		Elapsed:      now.Sub(sessionStart),
+		SegmentRunes: segRunes,
+		GotFinal:     gotFinal,
+		SilenceHeld:  silenceHeld,
+	}, defaultSubtitleRotationPolicy)
+	return decision.Rotate, decision.Reason
+}
+
+func (r *subtitleRun) run() {
+	defer r.finalize()
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[SUB][PANIC] %v", rec)
+			r.eng.app.SetOverlayAudioLevel(0)
+			r.eng.app.SetSubtitleActive(false)
+		}
+	}()
+	r.loop()
+}
+
+func (r *subtitleRun) finalize() {
+	defer close(r.done)
+	if r.cancel != nil {
+		r.cancel()
+	}
+	if r.captureCancel != nil {
+		r.captureCancel()
+	}
+	if r.captureStarted.Load() {
+		<-r.captureDone
+	}
+	app := r.eng.app
+	app.SetOverlayAudioLevel(0)
+	r.eng.client.Reset()
+	wasActive := r.eng.subtitle.finishRun(r)
+	if wasActive {
+		app.SetSubtitleActive(false)
+	}
+	r.eng.prewarm()
+}
+
+func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
+	defer func() {
+		enc.Close()
+		close(r.captureDone)
+		r.eng.app.SetOverlayAudioLevel(0)
+	}()
+
+	startMs := time.Now().UnixMilli()
+	var frameIdx int64
+	var level float64
+	err := mic.CaptureRecord(r.captureCtx, sampleRate, channels, frameDuration, func(pcm []byte) error {
+		select {
+		case <-r.captureCtx.Done():
+			return context.Canceled
+		default:
+		}
+		raw := pcmLevel(pcm)
+		if raw > level {
+			level = level*0.35 + raw*0.65
+		} else {
+			level = level*0.8 + raw*0.2
+		}
+		r.eng.app.SetOverlayAudioLevel(level)
+
+		now := time.Now()
+		r.mu.Lock()
+		r.silence.update(raw, now)
+		r.mu.Unlock()
+
+		opusData, encErr := enc.Encode(pcm)
+		if encErr != nil {
+			return nil
+		}
+		ts := startMs + frameIdx*int64(frameDuration)
+		frameIdx++
+		if r.hist.add(opusData, ts) {
+			r.dropped.Add(1)
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("[SUB][MIC] capture error: %v", err)
+		if r.stopRequested() || r.ctx.Err() != nil {
+			return
+		}
+		r.captureFailed.Store(true)
+		r.eng.subtitle.deactivate(r)
+		r.requestStop(subtitleStatusMicError, tray.OverlayError)
+	}
+	log.Printf("[SUB][MIC] capture stopped frames=%d dropped=%d", frameIdx, r.dropped.Load())
+}
+
+func (r *subtitleRun) finishSession() (string, error) {
+	ctx, cancel := context.WithTimeout(r.ctx, subtitleFinishTimeout)
+	defer cancel()
+	start := time.Now()
+	res, err := r.eng.client.FinishSession(ctx)
+	log.Printf("[SUB][FINISH] done in %dms err=%v", time.Since(start).Milliseconds(), err)
+	return res, err
+}
+
+func (r *subtitleRun) loop() {
+	if r.ctx.Err() != nil || r.stopRequested() {
+		return
+	}
+	enc, err := asr.NewOpusEncoder(sampleRate, channels, frameDuration)
+	if err != nil {
+		log.Printf("[SUB] encoder init failed: %v", err)
+		r.mu.Lock()
+		r.stopping = true
+		r.status = subtitleStatusInitError
+		r.level = tray.OverlayError
+		r.mu.Unlock()
+		r.eng.subtitle.deactivate(r)
+		r.eng.app.SetOverlayAudioLevel(0)
+		r.eng.app.UpdateSubtitleOverlay(subtitleStatusInitError, "音频编码不可用", tray.OverlayError)
+		r.eng.app.SetSubtitleActive(false)
+		return
+	}
+	r.captureStarted.Store(true)
+	go r.captureLoop(enc)
+
+	attempt := 0
+	nextStart := int64(-1)
+	for {
+		if r.ctx.Err() != nil || r.stopRequested() {
+			return
+		}
+
+		// 建连：字幕模式网络失败无限重试，采集与历史缓存不中断。
+		for {
+			if r.ctx.Err() != nil || r.stopRequested() {
+				return
+			}
+			err := r.eng.client.StartSession(r.stopCtx)
+			if err == nil {
+				break
+			}
+			if r.ctx.Err() != nil || r.stopRequested() || r.stopCtx.Err() != nil {
+				return
+			}
+			log.Printf("[SUB][CONN] StartSession failed: %v", err)
+			r.setStatusIfNotStopping(subtitleStatusReconnecting, tray.OverlayRecording)
+			attempt++
+			backoff := subtitleRetryBackoff(attempt)
+			log.Printf("[SUB][RETRY] attempt %d wait %dms: %v", attempt, backoff.Milliseconds(), err)
+			r.eng.client.Reset()
+			r.eng.prewarm()
+			if !sleepCtx(r.stopCtx, backoff) {
+				return
+			}
+		}
+
+		if r.stopRequested() || r.ctx.Err() != nil {
+			return
+		}
+		if r.captureFailed.Load() {
+			r.eng.subtitle.deactivate(r)
+			r.requestStop(subtitleStatusMicError, tray.OverlayError)
+			return
+		}
+
+		oldest, next := r.hist.bounds()
+		cursor := nextStart
+		if cursor < 0 {
+			cursor = oldest
+		}
+		if cursor < oldest {
+			cursor = oldest
+		}
+		nextStart = -1
+		cs := &subtitleConnState{
+			cursor:         cursor,
+			firstOnConn:    true,
+			connectedSince: time.Now(),
+			replayUntil:    next,
+			replaying:      cursor < next,
+		}
+		r.setStatusIfNotStopping(subtitleStatusListening, tray.OverlayRecording)
+		log.Printf("[SUB][CONN] Session ready, pendingFrames=%d", next-cursor)
+
+		switch r.runConnected(cs) {
+		case subtitleExitFinish:
+			res, ferr := r.finishSession()
+			if ferr != nil {
+				log.Printf("[SUB][FINISH] error: %v", ferr)
+			}
+			latest := pickFinishSegmentText(r.currentSegment(), res)
+			r.commitSegment(latest)
+			return
+
+		case subtitleExitRotate:
+			boundary := cs.cursor
+			res, ferr := r.finishSession()
+			if ferr != nil {
+				log.Printf("[SUB][ROTATE] finish error: %v", ferr)
+			}
+			latest := pickFinishSegmentText(r.currentSegment(), res)
+			r.commitSegment(latest)
+			oldest := r.hist.oldest()
+			startAt := subtitleReplayStart(boundary, oldest, subtitleReplayFrames)
+			nextStart = startAt
+			attempt = 0
+			log.Printf("[SUB][ROTATE] committed, nextStart=%d replay=%d", startAt, boundary-startAt)
+			r.eng.prewarm()
+			continue
+
+		case subtitleExitReconnect:
+			if cs.gotResult || time.Since(cs.connectedSince) >= subtitleStableConnDuration {
+				attempt = 0
+			}
+			boundary := cs.cursor
+			r.commitSegment("")
+			oldest := r.hist.oldest()
+			nextStart = subtitleReplayStart(boundary, oldest, subtitleReplayFrames)
+			if r.stopRequested() || r.ctx.Err() != nil {
+				return
+			}
+			r.setStatusIfNotStopping(subtitleStatusReconnecting, tray.OverlayRecording)
+			attempt++
+			backoff := subtitleRetryBackoff(attempt)
+			log.Printf("[SUB][RETRY] reconnect attempt %d wait %dms: %v", attempt, backoff.Milliseconds(), cs.lastErr)
+			r.eng.client.Reset()
+			r.eng.prewarm()
+			if !sleepCtx(r.stopCtx, backoff) {
+				return
+			}
+
+		case subtitleExitAbort:
+			return
+		}
+	}
+}
+
+type subtitleConnState struct {
+	cursor         int64
+	firstOnConn    bool
+	connectedSince time.Time
+	gotResult      bool
+	gotFinal       bool
+	replayUntil    int64
+	replaying      bool
+	lastErr        error
+}
+
+type subtitleExit int
+
+const (
+	subtitleExitFinish subtitleExit = iota
+	subtitleExitRotate
+	subtitleExitReconnect
+	subtitleExitAbort
+)
+
+func (r *subtitleRun) handleResult(cs *subtitleConnState, res asr.ASRResult) bool {
+	switch res.Type {
+	case asr.RespInterimResult, asr.RespFinalResult:
+		if res.Text == "" {
+			return false
+		}
+		cs.gotResult = true
+		cs.gotFinal = res.Type == asr.RespFinalResult
+		r.applySegmentResult(res.Text)
+	case asr.RespError:
+		log.Printf("[SUB][ERR] %s", res.Error)
+		cs.lastErr = errors.New(res.Error)
+		return true
+	}
+	return false
+}
+
+func (r *subtitleRun) handlePendingResult(cs *subtitleConnState) bool {
+	if res, ok := tryClientResult(r.eng.client); ok {
+		return r.handleResult(cs, res)
+	}
+	return false
+}
+
+func (r *subtitleRun) runConnected(cs *subtitleConnState) subtitleExit {
+	var blockedSince time.Time
+	for {
+		if r.ctx.Err() != nil {
+			return subtitleExitAbort
+		}
+
+		for {
+			oldest, next := r.hist.bounds()
+			if cs.cursor < oldest {
+				cs.cursor = oldest
+			}
+			if cs.cursor >= next {
+				break
+			}
+			f, ok := r.hist.get(cs.cursor)
+			if !ok {
+				cs.cursor = r.hist.oldest()
+				continue
+			}
+			state := sami.FrameStateMiddle
+			if cs.firstOnConn {
+				state = sami.FrameStateFirst
+				cs.firstOnConn = false
+			}
+			if err := r.eng.client.SendOpusFrame(f.data, state, f.ts); err != nil {
+				if errors.Is(err, asr.ErrSendQueueFull) {
+					if blockedSince.IsZero() {
+						blockedSince = time.Now()
+					}
+					if time.Since(blockedSince) > subtitleSendStallTimeout {
+						cs.lastErr = fmt.Errorf("send queue stalled: %w", err)
+						return subtitleExitReconnect
+					}
+					if r.handlePendingResult(cs) {
+						return subtitleExitReconnect
+					}
+					if r.stopRequested() {
+						return subtitleExitFinish
+					}
+					if r.ctx.Err() != nil {
+						return subtitleExitAbort
+					}
+					if !sleepCtx(r.ctx, 2*time.Millisecond) {
+						return subtitleExitAbort
+					}
+					continue
+				}
+				if r.ctx.Err() == nil {
+					log.Printf("[SUB][SEND] error: %v", err)
+				}
+				cs.lastErr = err
+				return subtitleExitReconnect
+			}
+			blockedSince = time.Time{}
+			cs.cursor++
+
+			if r.handlePendingResult(cs) {
+				return subtitleExitReconnect
+			}
+			if cs.replaying {
+				if cs.cursor >= cs.replayUntil {
+					cs.replaying = false
+				} else if !sleepCtx(r.ctx, subtitleReplayFrameInterval) {
+					return subtitleExitAbort
+				}
+			}
+		}
+
+		if r.stopRequested() {
+			if r.captureFinished() && cs.cursor >= r.hist.next() {
+				return subtitleExitFinish
+			}
+		} else if !cs.replaying {
+			if rotate, reason := r.shouldRotate(time.Now(), cs.connectedSince, cs.gotFinal); rotate {
+				log.Printf("[SUB][ROTATE] trigger=%s", reason)
+				return subtitleExitRotate
+			}
+		}
+
+		var captureCh <-chan struct{}
+		if !r.captureFinished() {
+			captureCh = r.captureDone
+		}
+		var stopCh <-chan struct{}
+		if !r.stopRequested() {
+			stopCh = r.stopCh
+		}
+		select {
+		case <-r.ctx.Done():
+			return subtitleExitAbort
+		case <-stopCh:
+		case <-captureCh:
+		case <-r.hist.notify:
+		case res, ok := <-r.eng.client.Results():
+			if !ok {
+				cs.lastErr = errors.New("results channel closed")
+				return subtitleExitReconnect
+			}
+			if r.handleResult(cs, res) {
+				return subtitleExitReconnect
+			}
+		}
+	}
+}
+
+func (r *subtitleRun) captureFinished() bool {
+	select {
+	case <-r.captureDone:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *subtitleRun) stopTime() time.Time {
+	if ns := r.stopAt.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Now()
+}

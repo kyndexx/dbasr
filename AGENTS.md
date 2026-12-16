@@ -7,15 +7,17 @@ This project is a Go 1.24 module (`online_asr_go`) with no external build depend
 ```
 ./
 ├── asr/                  # WebSocket ASR client + Opus encoding adapter
-├── cmd/tray/             # Main entry point (hotkey + streaming input)
+├── cmd/tray/             # Main entry point (dictation + live subtitle modes)
+│   ├── main.go           # Dictation state machine / retry / preconnect
+│   └── subtitle.go       # Live subtitle loop, rotation, reconnect, bounded tail
 ├── device/               # Device registration and token retrieval
-├── mic/                  # Win32 waveIn microphone capture
+├── mic/                  # Win32 waveIn microphone capture + input device selection
 ├── opusenc/              # Opus encoding via in-memory PE loader
 │   ├── pe.go             # Reflective PE loader for embedded opus.dll
 │   └── opus.dll          # Embedded via //go:embed, never extracted to disk
 ├── sami/                 # SAMI wire-protocol encode/decode
-├── store/                # Registry storage for credentials/hotkey/autostart + legacy migration
-├── tray/                 # Windows UI (translucent overlay, scrolling, waveform, settings, icons, clipboard)
+├── store/                # Registry storage: credentials/hotkey/autostart/audio/subtitle config
+├── tray/                 # Windows UI (translucent overlay, subtitle, waveform, settings, mic picker, icons, clipboard)
 ├── go.mod / go.sum
 ├── build.bat             # Windows build script (single GUI exe)
 ├── cmd/tray/rsrc.syso    # Exe icon/version/manifest resources

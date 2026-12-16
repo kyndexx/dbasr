@@ -56,7 +56,12 @@ var (
 	procDestroyMenu              = user32.NewProc("DestroyMenu")
 	procMessageBoxW              = user32.NewProc("MessageBoxW")
 	procMonitorFromWindow        = user32.NewProc("MonitorFromWindow")
+	procMonitorFromPoint         = user32.NewProc("MonitorFromPoint")
 	procGetMonitorInfoW          = user32.NewProc("GetMonitorInfoW")
+	procGetWindowLongW           = user32.NewProc("GetWindowLongW")
+	procSetWindowLongW           = user32.NewProc("SetWindowLongW")
+	procSetCapture               = user32.NewProc("SetCapture")
+	procReleaseCapture           = user32.NewProc("ReleaseCapture")
 	procGetDpiForSystem          = user32.NewProc("GetDpiForSystem")
 	procSetProcessDpiContext     = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware       = user32.NewProc("SetProcessDPIAware")
@@ -130,12 +135,20 @@ const (
 	WM_TRAYICON       = WM_USER + 104
 	WM_TRAY_UPDATE    = WM_USER + 105
 
-	WM_ERASEBKGND    = 0x0014
-	WM_NCHITTEST     = 0x0084
-	WM_TIMER         = 0x0113
-	WM_DPICHANGED    = 0x02E0
-	WM_LBUTTONDBLCLK = 0x0203
-	WM_RBUTTONUP     = 0x0205
+	WM_ERASEBKGND     = 0x0014
+	WM_NCHITTEST      = 0x0084
+	WM_TIMER          = 0x0113
+	WM_DPICHANGED     = 0x02E0
+	WM_LBUTTONDBLCLK  = 0x0203
+	WM_RBUTTONUP      = 0x0205
+	WM_MOUSEMOVE      = 0x0200
+	WM_LBUTTONDOWN    = 0x0201
+	WM_LBUTTONUP      = 0x0202
+	WM_CAPTURECHANGED = 0x0215
+	WM_MOUSEACTIVATE  = 0x0021
+
+	hotkeyIDDictation = 1
+	hotkeyIDSubtitle  = 2
 
 	MOD_ALT = 1
 
@@ -174,6 +187,8 @@ const (
 	VK_V       = 0x56
 
 	HTTRANSPARENT = -1
+	HTCLIENT      = 1
+	MA_NOACTIVATE = 3
 
 	NIM_ADD     = 0
 	NIM_MODIFY  = 1
@@ -309,11 +324,12 @@ type INPUT struct {
 }
 
 type OverlayState struct {
-	Status  string
-	Text    string
-	Level   OverlayLevel
-	Anchor  uintptr
-	Visible bool
+	Status   string
+	Text     string
+	Level    OverlayLevel
+	Anchor   uintptr
+	Visible  bool
+	Subtitle bool
 }
 
 type App struct {
@@ -323,27 +339,45 @@ type App struct {
 	hotkeyID int
 	dpi      int
 
-	mu            sync.Mutex
-	recording     bool
-	overlay       OverlayState
-	overlayPosted bool
-	lastResult    string
+	mu               sync.Mutex
+	recording        bool
+	overlay          OverlayState
+	overlayPosted    bool
+	lastResult       string
+	subtitleCfg      store.SubtitleConfig
+	subtitleActive   bool
+	subtitleHidden   bool
+	subtitleFullText string
+	subStatus        string
+	subText          string
+	subLevel         OverlayLevel
 
 	audioLevel atomic.Uint64 // math.Float64bits(level)，供任意线程写入
 
-	onStart      func()
-	onStop       func()
-	onTextUpdate func(string)
+	onStart          func()
+	onStop           func()
+	onTextUpdate     func(string)
+	onSubtitleToggle func()
 
 	// 仅 UI 线程访问：悬浮窗位置
-	overAnchor uintptr
-	overX      int32
-	overY      int32
-	overW      int32
-	overH      int32
+	overAnchor   uintptr
+	overX        int32
+	overY        int32
+	overW        int32
+	overH        int32
+	overSubtitle bool
+
+	// 仅 UI 线程访问：字幕窗拖动与快捷键状态
+	dragActive               bool
+	dragStartCursor          POINT
+	dragStartX               int32
+	dragStartY               int32
+	subtitleHotkeyRegistered bool
 
 	// 字体与绘制资源（仅 UI 线程访问）
 	hwndFont       uintptr
+	hwndSubFont    uintptr
+	subFontSize    int
 	hwndHintFont   uintptr
 	hwndStatusFont uintptr
 	hwndTimeFont   uintptr
@@ -363,6 +397,7 @@ type App struct {
 	mainMaskText     string
 	mainMaskW        int32
 	mainMaskDpi      int
+	mainMaskSub      bool
 	mainMask         *textMask
 	mainShadow       *textMask
 	smallMasks       map[string]*cachedMask
@@ -407,11 +442,23 @@ var (
 )
 
 func NewApp() *App {
-	return &App{hotkeyID: 1, dpi: 96}
+	return &App{hotkeyID: hotkeyIDDictation, dpi: 96, subtitleCfg: store.DefaultSubtitleConfig()}
 }
-func (a *App) OnStart(fn func())            { a.onStart = fn }
-func (a *App) OnStop(fn func())             { a.onStop = fn }
-func (a *App) OnTextUpdate(fn func(string)) { a.onTextUpdate = fn }
+func (a *App) OnStart(fn func()) {
+	a.mu.Lock()
+	a.onStart = fn
+	a.mu.Unlock()
+}
+func (a *App) OnStop(fn func()) {
+	a.mu.Lock()
+	a.onStop = fn
+	a.mu.Unlock()
+}
+func (a *App) OnTextUpdate(fn func(string)) {
+	a.mu.Lock()
+	a.onTextUpdate = fn
+	a.mu.Unlock()
+}
 
 func init() {
 	hotkeyCfg.Key = "Alt+H"
@@ -666,11 +713,15 @@ func (a *App) Run() error {
 	}
 	a.hwnd = hwnd
 
+	// 读取字幕配置（仅内存；缺失/非法回退默认），预创建隐藏悬浮窗
+	a.loadSubtitleConfig()
+
 	// 预创建隐藏悬浮窗，首次热键零延迟显示
 	a.ensureOverlayWindow()
 
 	LoadHotkeyConfig()
 	a.registerHotkeyWithFallback(hwnd)
+	a.registerSubtitleHotkeyWithFallback(hwnd)
 	a.addTrayIcon()
 
 	var msg MSG
@@ -748,7 +799,11 @@ func (a *App) handleToggle() {
 func (a *App) wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case WM_HOTKEY:
-		a.handleToggle()
+		if uint32(wParam) == hotkeyIDSubtitle {
+			a.handleSubtitleToggle()
+		} else {
+			a.handleToggle()
+		}
 		return 0
 	case WM_UPDATE_OVERLAY:
 		a.handleOverlayUpdate()
@@ -791,11 +846,38 @@ func (a *App) currentRecording() bool {
 	return rec
 }
 
+func (a *App) currentTrayStates() (recording, subtitle bool) {
+	a.mu.Lock()
+	recording = a.recording
+	subtitle = a.subtitleActive
+	a.mu.Unlock()
+	return recording, subtitle
+}
+
 func (a *App) trayTip(recording bool) string {
+	a.mu.Lock()
+	subActive := a.subtitleActive
+	subStatus := strings.TrimSpace(a.overlay.Status)
+	cfg := a.subtitleCfg
+	a.mu.Unlock()
+	subKey := strings.TrimSpace(cfg.Hotkey)
+	if subKey == "" {
+		subKey = store.DefaultSubtitleHotkey
+	}
+	if subActive {
+		state := "聆听中"
+		if strings.Contains(subStatus, "重连") {
+			state = "重连中"
+		}
+		if recording {
+			return "豆包语音输入 - 录音中 / 实时字幕 · " + state + " (" + subKey + " 停止字幕)"
+		}
+		return "豆包语音输入 - 实时字幕 · " + state + " (" + subKey + " 停止)"
+	}
 	if recording {
 		return "豆包语音输入 - 录音中 (" + hotkeyCfg.Key + " 停止)"
 	}
-	return "豆包语音输入 (" + hotkeyCfg.Key + " 开始/停止)"
+	return "豆包语音输入 (" + hotkeyCfg.Key + " 听写 / " + subKey + " 字幕)"
 }
 
 func (a *App) addTrayIcon() {
@@ -809,9 +891,9 @@ func (a *App) addTrayIcon() {
 		log.Printf("[TRAY] create icons failed: idle=%d rec=%d (desired=%d)", a.iconIdle, a.iconRec, desired)
 	}
 
-	rec := a.currentRecording()
+	rec, sub := a.currentTrayStates()
 	icon := a.iconIdle
-	if rec && a.iconRec != 0 {
+	if (rec || sub) && a.iconRec != 0 {
 		icon = a.iconRec
 	}
 	if icon == 0 {
@@ -836,9 +918,9 @@ func (a *App) updateTrayIcon() {
 	if !a.trayAdded {
 		return
 	}
-	rec := a.currentRecording()
+	rec, sub := a.currentTrayStates()
 	icon := a.iconIdle
-	if rec && a.iconRec != 0 {
+	if (rec || sub) && a.iconRec != 0 {
 		icon = a.iconRec
 	}
 	if icon == 0 {
@@ -850,7 +932,7 @@ func (a *App) updateTrayIcon() {
 	copyUTF16Z(nid.SzTip[:], a.trayTip(rec))
 	r, _, _ := procShellNotifyIconW.Call(NIM_MODIFY, uintptr(unsafe.Pointer(&nid)))
 	if r == 0 {
-		log.Printf("[TRAY] modify icon failed (recording=%v)", rec)
+		log.Printf("[TRAY] modify icon failed (recording=%v subtitle=%v)", rec, sub)
 	}
 }
 
@@ -881,16 +963,41 @@ func (a *App) showTrayMenu() {
 		return
 	}
 	const (
-		menuToggle   = 1
-		menuCopyLast = 2
-		menuSettings = 3
-		menuStatus   = 4
-		menuExit     = 5
+		menuSubtitleToggle = 1
+		menuSubtitleCopy   = 2
+		menuSubtitleHide   = 3
+		menuSubtitleClear  = 4
+		menuToggle         = 5
+		menuCopyLast       = 6
+		menuSettings       = 7
+		menuMicrophone     = 8
+		menuStatus         = 9
+		menuExit           = 10
 	)
+	a.mu.Lock()
+	subActive := a.subtitleActive
+	subShown := a.overlay.Subtitle && a.overlay.Visible
+	a.mu.Unlock()
+	subKey := a.subtitleHotkeyKey()
+
+	subToggleLabel := "开始实时字幕 (" + subKey + ")"
+	if subActive {
+		subToggleLabel = "停止实时字幕 (" + subKey + ")"
+	}
+	hideLabel := "显示字幕窗口"
+	if subShown {
+		hideLabel = "隐藏字幕窗口"
+	}
+	appendMenuString(menu, MF_STRING, menuSubtitleToggle, subToggleLabel)
+	appendMenuString(menu, MF_STRING, menuSubtitleCopy, "复制全部字幕")
+	appendMenuString(menu, MF_STRING, menuSubtitleHide, hideLabel)
+	appendMenuString(menu, MF_STRING, menuSubtitleClear, "清除字幕")
+	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	appendMenuString(menu, MF_STRING, menuToggle, "开始/停止录音 ("+hotkeyCfg.Key+")")
 	appendMenuString(menu, MF_STRING, menuCopyLast, "复制上次结果")
 	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	appendMenuString(menu, MF_STRING, menuSettings, "设置…")
+	appendMenuString(menu, MF_STRING, menuMicrophone, "麦克风输入…")
 	appendMenuString(menu, MF_STRING, menuStatus, "状态/关于")
 	procAppendMenuW.Call(menu, MF_SEPARATOR, 0, 0)
 	appendMenuString(menu, MF_STRING, menuExit, "退出")
@@ -903,6 +1010,25 @@ func (a *App) showTrayMenu() {
 	procPostMessageW.Call(a.hwnd, 0, 0, 0)
 
 	switch uint32(cmd) {
+	case menuSubtitleToggle:
+		a.handleSubtitleToggle()
+	case menuSubtitleCopy:
+		a.mu.Lock()
+		text := a.subtitleFullText
+		a.mu.Unlock()
+		if text != "" {
+			if err := CopyToClipboard(text); err != nil {
+				log.Printf("[TRAY] copy subtitle failed: %v", err)
+			}
+		}
+	case menuSubtitleHide:
+		if subShown {
+			a.hideSubtitleWindow()
+		} else {
+			a.showSubtitleWindow()
+		}
+	case menuSubtitleClear:
+		a.clearSubtitle()
 	case menuToggle:
 		a.handleToggle()
 	case menuCopyLast:
@@ -916,6 +1042,8 @@ func (a *App) showTrayMenu() {
 		}
 	case menuSettings:
 		a.showSettingsDialog()
+	case menuMicrophone:
+		a.showMicSettingsDialog()
 	case menuStatus:
 		a.showStatusDialog()
 	case menuExit:
@@ -1006,6 +1134,11 @@ func (a *App) currentAudioLevel() float64 {
 
 func (a *App) HideOverlay() {
 	a.mu.Lock()
+	// 字幕模式由字幕自身控制显隐；听写收尾隐藏时不要误隐藏字幕窗。
+	if a.overlay.Subtitle {
+		a.mu.Unlock()
+		return
+	}
 	a.overlay.Visible = false
 	post := a.postOverlayUpdateLocked()
 	a.mu.Unlock()
