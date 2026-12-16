@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,11 +57,111 @@ func TestMergeSegmentText(t *testing.T) {
 		{"single rune overlap", "好的", "的确如此", "好的确如此"},
 		{"english overlap", "hello world", "world peace", "hello world peace"},
 		{"overlap in middle", "abc", "bcd", "abcd"},
+		{
+			"normalized replay duplicate with case and spacing differences",
+			"We send them to supercomputers around the world.",
+			"Them to super computers around the world.",
+			"We send them to supercomputers around the world.",
+		},
+		{
+			"normalized replay plus new tail",
+			"We send them to supercomputers around the world.",
+			"Them to super computers around the world. These.",
+			"We send them to supercomputers around the world. These.",
+		},
+		{
+			"normalized partial overlap across punctuation",
+			"Hello, World!",
+			"world peace",
+			"Hello, World! peace",
+		},
+		{
+			"normalized overlap keeps next punctuation when prev has none",
+			"Hello World",
+			"world.",
+			"Hello World.",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := mergeSegmentText(tc.prev, tc.next); got != tc.want {
 				t.Fatalf("mergeSegmentText(%q, %q) = %q, want %q", tc.prev, tc.next, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProvisionalTailFromStreaming(t *testing.T) {
+	committedReplay := "We send them to supercomputers around the world."
+	tests := []struct {
+		name      string
+		committed string
+		segment   string
+		streaming string
+		want      string
+	}{
+		{"empty streaming", "", "Hello world.", "", ""},
+		{"segment only no tail yet", "", "Hello world.", "Hello world.", ""},
+		{"EN cumulative prefix strips stable target", "", "Hello world.", "Hello world. Today", "Today"},
+		{"EN case punctuation prefix", "", "Hello world.", "hello, WORLD! Today", "Today"},
+		{"ZH cumulative prefix strips stable target", "", "大家好。", "大家好。我们", "我们"},
+		{"tail-only streaming is displayed", "", "Hello world.", "Today is", "Today is"},
+		{"segment suffix prefix overlap", "", "Hello world.", "world. Today", "Today"},
+		{
+			"full stable prefix with committed and segment",
+			"Hello world.",
+			"How are you?",
+			"Hello world. How are you? Fine",
+			"Fine",
+		},
+		{
+			"committed only new session prefix replay",
+			"Hello world.",
+			"",
+			"Hello world. Today",
+			"Today",
+		},
+		{"committed only exact replay hidden", "Hello world.", "", "Hello world.", ""},
+		{"lagging streaming prefix swallowed", "Hello world.", "", "Hello", ""},
+		{"short tail The not swallowed", "Hello world.", "", "The.", "The."},
+		{"short tail A not swallowed", "Hello world.", "", "A.", "A."},
+		{"short tail Every not swallowed", "Hello world.", "", "Every.", "Every."},
+		{"short tail Every not swallowed by matching segment prefix", "", "Everyone is here.", "Every.", "Every."},
+		{"replay suffix hidden Them", committedReplay, "", "Them.", ""},
+		{
+			"replay suffix hidden with variant spacing",
+			committedReplay,
+			"",
+			"Them to super computers around the world.",
+			"",
+		},
+		{
+			"replay suffix plus new sentence tail",
+			committedReplay,
+			"",
+			"Them to supercomputers around the world. These.",
+			"These.",
+		},
+		{
+			"new tail after replay not swallowed",
+			committedReplay,
+			"",
+			"These computers.",
+			"These computers.",
+		},
+		{
+			"replay recognition variance hidden",
+			committedReplay,
+			"",
+			"Them to supercomputers around the word.",
+			"",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := provisionalTailFromStreaming(tc.committed, tc.segment, tc.streaming); got != tc.want {
+				t.Fatalf("provisionalTailFromStreaming(%q, %q, %q) = %q, want %q",
+					tc.committed, tc.segment, tc.streaming, got, tc.want)
 			}
 		})
 	}
@@ -251,7 +352,7 @@ func TestSubtitleHandleResultOnlyUsesOptimizedResults(t *testing.T) {
 	})
 	cs := &subtitleConnState{}
 
-	// 普通流式中间态：连接仍算收到数据，但字幕缓冲/翻译/显示都不更新。
+	// 普通流式中间态：连接仍算收到数据；稳定缓冲不更新，仅更新底部临时尾部。
 	if run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello", IsFinal: false, Optimized: false}) {
 		t.Fatal("plain interim result should not trigger reconnect")
 	}
@@ -260,6 +361,9 @@ func TestSubtitleHandleResultOnlyUsesOptimizedResults(t *testing.T) {
 	}
 	if got := run.currentSegment(); got != "" {
 		t.Fatalf("segment after plain interim = %q, want empty", got)
+	}
+	if got := run.currentProvisional(); got != "Hello" {
+		t.Fatalf("provisional after plain interim = %q, want %q", got, "Hello")
 	}
 	if cs.gotFinal {
 		t.Fatal("plain interim should not mark gotFinal")
@@ -272,20 +376,29 @@ func TestSubtitleHandleResultOnlyUsesOptimizedResults(t *testing.T) {
 	if got := run.currentSegment(); got != "Hello World." {
 		t.Fatalf("segment after optimized result = %q, want %q", got, "Hello World.")
 	}
+	if got := run.currentProvisional(); got != "" {
+		t.Fatalf("optimized result should clear provisional tail, got %q", got)
+	}
 	if !cs.gotFinal {
 		t.Fatal("optimized result should mark gotFinal")
 	}
 
-	// 优化后紧接着到来的流式中间态不能覆盖已显示的优化文本。
+	// 优化后紧接着到来的流式中间态不能覆盖稳定文本，只生成临时尾部。
 	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello World. Today is", IsFinal: false, Optimized: false})
 	if got := run.currentSegment(); got != "Hello World." {
 		t.Fatalf("segment overwritten by plain interim = %q, want %q", got, "Hello World.")
 	}
+	if got := run.currentProvisional(); got != "Today is" {
+		t.Fatalf("provisional after cumulative interim = %q, want %q", got, "Today is")
+	}
 
-	// VAD 终稿更新字幕；终稿即使未显式标记 Optimized 也按优化结果接受。
+	// VAD 终稿更新字幕并清空临时尾部；终稿即使未显式标记 Optimized 也按优化结果接受。
 	run.handleResult(cs, asr.ASRResult{Type: asr.RespFinalResult, Text: "Hello World. Today is a nice day.", IsFinal: true})
 	if got := run.currentSegment(); got != "Hello World. Today is a nice day." {
 		t.Fatalf("segment after final = %q", got)
+	}
+	if got := run.currentProvisional(); got != "" {
+		t.Fatalf("final result should clear provisional tail, got %q", got)
 	}
 	if !cs.gotFinal {
 		t.Fatal("final result should mark gotFinal")
@@ -295,6 +408,224 @@ func TestSubtitleHandleResultOnlyUsesOptimizedResults(t *testing.T) {
 	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "", Optimized: true})
 	if got := run.currentSegment(); got != "Hello World. Today is a nice day." {
 		t.Fatalf("empty result changed segment: %q", got)
+	}
+}
+
+type provisionalFakeTranslateClient struct {
+	mu    sync.Mutex
+	calls [][]string
+}
+
+func (c *provisionalFakeTranslateClient) TranslateToChinese(_ context.Context, texts []string) ([]string, error) {
+	c.mu.Lock()
+	c.calls = append(c.calls, append([]string(nil), texts...))
+	c.mu.Unlock()
+	out := make([]string, len(texts))
+	for i, text := range texts {
+		out[i] = "译:" + text
+	}
+	return out, nil
+}
+
+func (c *provisionalFakeTranslateClient) snapshot() [][]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([][]string, len(c.calls))
+	for i := range c.calls {
+		out[i] = append([]string(nil), c.calls[i]...)
+	}
+	return out
+}
+
+func subtitleRunDisplay(r *subtitleRun) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.displayTextLocked()
+}
+
+func waitSubtitleRunDisplay(t *testing.T, r *subtitleRun, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := subtitleRunDisplay(r)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run display = %q, want %q", got, want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestSubtitleRunProvisionalTailDisplayAndTranslationIsolation(t *testing.T) {
+	eng := &Engine{app: tray.NewApp()}
+	run := newSubtitleRun(eng)
+	client := &provisionalFakeTranslateClient{}
+	tr := newSubtitleTranslation(run.stopCtx, client, nil, subtitleTranslateOptions{
+		debounce:    15 * time.Millisecond,
+		timeout:     time.Second,
+		retryBase:   20 * time.Millisecond,
+		retryMax:    40 * time.Millisecond,
+		maxAttempts: 2,
+	})
+	run.mu.Lock()
+	run.translator = tr
+	run.mu.Unlock()
+	t.Cleanup(func() {
+		tr.Close()
+		run.cancel()
+		run.captureCancel()
+		run.stopCancel()
+	})
+	cs := &subtitleConnState{}
+
+	// Plain streaming interim only shows a provisional tail; translator is untouched.
+	if run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello wor", IsFinal: false, Optimized: false}) {
+		t.Fatal("streaming interim should not trigger reconnect")
+	}
+	if cs.gotFinal {
+		t.Fatal("streaming interim should not mark gotFinal")
+	}
+	if got := run.currentSegment(); got != "" {
+		t.Fatalf("segment after streaming interim = %q, want empty", got)
+	}
+	if got := run.currentProvisional(); got != "Hello wor" {
+		t.Fatalf("provisional after streaming interim = %q, want %q", got, "Hello wor")
+	}
+	if got := subtitleRunDisplay(run); got != "Hello wor" {
+		t.Fatalf("display after streaming interim = %q, want provisional only", got)
+	}
+	if calls := client.snapshot(); len(calls) != 0 {
+		t.Fatalf("provisional tail must not be sent to translator: %v", calls)
+	}
+
+	// Optimized result replaces the stable segment and clears the provisional tail.
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello World.", IsFinal: false, Optimized: true})
+	if got := run.currentSegment(); got != "Hello World." {
+		t.Fatalf("segment after optimized = %q, want %q", got, "Hello World.")
+	}
+	if got := run.currentProvisional(); got != "" {
+		t.Fatalf("provisional after optimized = %q, want empty", got)
+	}
+	if !cs.gotFinal {
+		t.Fatal("optimized result should mark gotFinal")
+	}
+	waitSubtitleRunDisplay(t, run, "译:Hello World.")
+
+	// Cumulative streaming interim below stable line becomes provisional tail only.
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello World. Today is", IsFinal: false, Optimized: false})
+	if got := run.currentSegment(); got != "Hello World." {
+		t.Fatalf("stable segment changed by streaming interim: %q", got)
+	}
+	if got := run.currentProvisional(); got != "Today is" {
+		t.Fatalf("provisional = %q, want %q", got, "Today is")
+	}
+	if got := subtitleRunDisplay(run); got != "译:Hello World.\nToday is" {
+		t.Fatalf("stable + provisional display = %q", got)
+	}
+	calls := client.snapshot()
+	if len(calls) != 1 || !reflect.DeepEqual(calls[0], []string{"Hello World."}) {
+		t.Fatalf("translator calls after provisional = %v, want only stable sentence", calls)
+	}
+
+	// Optimized frame with StreamingTail replaces provisional and translates new stable sentence only.
+	run.handleResult(cs, asr.ASRResult{
+		Type:          asr.RespInterimResult,
+		Text:          "Hello World. Around the world.",
+		Optimized:     true,
+		StreamingTail: "These.",
+	})
+	if got := run.currentProvisional(); got != "These." {
+		t.Fatalf("provisional from StreamingTail = %q, want %q", got, "These.")
+	}
+	waitSubtitleRunDisplay(t, run, "译:Hello World.\n译:Around the world.\nThese.")
+	calls = client.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("translator calls = %v, want 2 stable-only requests", calls)
+	}
+	if !reflect.DeepEqual(calls[1], []string{"Around the world."}) {
+		t.Fatalf("second translator request = %v, want only new stable sentence", calls[1])
+	}
+	for _, batch := range calls {
+		for _, text := range batch {
+			if text == "These." || text == "Today is" || text == "Hello wor" {
+				t.Fatalf("provisional text leaked to translator: %v", calls)
+			}
+		}
+	}
+}
+
+func TestSubtitleFinishCommitFallbackAndProvisionalClear(t *testing.T) {
+	eng := &Engine{app: tray.NewApp()}
+	run := newSubtitleRun(eng)
+	t.Cleanup(func() {
+		run.cancel()
+		run.captureCancel()
+		run.stopCancel()
+	})
+	cs := &subtitleConnState{}
+
+	// Empty finish result falls back to provisional tail when stable segment is empty.
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Today is a", IsFinal: false, Optimized: false})
+	if got := run.finishCommitText(""); got != "Today is a" {
+		t.Fatalf("finish fallback text = %q, want provisional tail", got)
+	}
+	run.commitSegment(run.finishCommitText(""))
+	if got := run.currentProvisional(); got != "" {
+		t.Fatalf("commitSegment should clear provisional, got %q", got)
+	}
+	run.mu.Lock()
+	full := run.text.full()
+	run.mu.Unlock()
+	if full != "Today is a" {
+		t.Fatalf("committed fallback text = %q, want %q", full, "Today is a")
+	}
+
+	// With an existing stable segment, empty finish merges the provisional tail.
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespFinalResult, Text: "Hello world.", IsFinal: true, Optimized: true})
+	if got := run.currentProvisional(); got != "" {
+		t.Fatalf("final result should clear provisional, got %q", got)
+	}
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello world. Today is", IsFinal: false, Optimized: false})
+	if got := run.currentProvisional(); got != "Today is" {
+		t.Fatalf("provisional after cumulative interim = %q, want %q", got, "Today is")
+	}
+	wantMerged := mergeSegmentText("Hello world.", "Today is")
+	if got := run.finishCommitText(""); got != wantMerged {
+		t.Fatalf("finish merge fallback = %q, want %q", got, wantMerged)
+	}
+
+	// Non-empty finish result still wins (provisional is not merged over real finish text).
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Next phrase", IsFinal: false, Optimized: false})
+	if got := run.finishCommitText("Hello world. Final finish."); got != "Hello world. Final finish." {
+		t.Fatalf("finish with real result = %q, want Hello world. Final finish.", got)
+	}
+	run.commitSegment("Hello world. Final finish.")
+	if got := run.currentProvisional(); got != "" {
+		t.Fatalf("commitSegment should clear provisional after real finish, got %q", got)
+	}
+}
+
+func TestSubtitleClearProvisionalOnReconnect(t *testing.T) {
+	eng := &Engine{app: tray.NewApp()}
+	run := newSubtitleRun(eng)
+	t.Cleanup(func() {
+		run.cancel()
+		run.captureCancel()
+		run.stopCancel()
+	})
+	cs := &subtitleConnState{}
+	run.handleResult(cs, asr.ASRResult{Type: asr.RespInterimResult, Text: "Hello world. Today", IsFinal: false, Optimized: false})
+	if got := run.currentProvisional(); got == "" {
+		t.Fatal("expected provisional tail before reconnect")
+	}
+	run.clearProvisional()
+	if got := run.currentProvisional(); got != "" {
+		t.Fatalf("provisional after reconnect clear = %q, want empty", got)
+	}
+	if got := subtitleRunDisplay(run); got != "" {
+		t.Fatalf("display after reconnect clear = %q, want empty", got)
 	}
 }
 

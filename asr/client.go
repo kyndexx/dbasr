@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"online_asr_go/sami"
 
@@ -39,7 +41,10 @@ type ASRResult struct {
 	// 包括 extra.nonstream_result=true 的优化非流式结果，以及终稿（VAD 终稿或旧版终稿）。
 	// 字幕模式只展示/翻译 Optimized 的结果；普通流式中间结果（is_interim=true 且无 nonstream_result）为 false。
 	Optimized bool
-	Error     string
+	// StreamingTail 仅非终稿的 Optimized 帧可能携带：从 results[0] 累计优化文本末尾
+	// 剥离出的下一段原始流式尾部（不属于稳定整句，不能送入翻译缓存）。
+	StreamingTail string
+	Error         string
 	// ConnID 标识产生该结果的连接代次，用于丢弃旧连接残留事件。
 	ConnID uint64
 }
@@ -433,6 +438,123 @@ func (c *Client) pushResult(r ASRResult) {
 	}
 }
 
+type asrResultTrack struct {
+	Text            string   `json:"text"`
+	IsInterim       *bool    `json:"is_interim"`
+	IsVADFinished   *bool    `json:"is_vad_finished"`
+	StreamASRFinish *bool    `json:"stream_asr_finish"`
+	StartTime       *float64 `json:"start_time"`
+	EndTime         *float64 `json:"end_time"`
+	Extra           struct {
+		NonstreamResult bool `json:"nonstream_result"`
+		SeqID           int  `json:"seq_id"`
+	} `json:"extra"`
+}
+
+type asrNormalizedText struct {
+	runes  []rune
+	starts []int
+	ends   []int
+}
+
+func normalizeASRMatch(s string) asrNormalizedText {
+	var out asrNormalizedText
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if size <= 0 {
+			size = 1
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			out.runes = append(out.runes, unicode.ToLower(r))
+			out.starts = append(out.starts, i)
+			out.ends = append(out.ends, i+size)
+		}
+		i += size
+	}
+	return out
+}
+
+// splitStreamingTail 从优化累计文本 cumulative 末尾剥离出原始流式尾部 rawTail。
+// 比较时忽略大小写/空白/标点，但切点保留累计文本原有标点与格式。
+func splitStreamingTail(cumulative, rawTail string) (clean, tail string, ok bool) {
+	rawNorm := normalizeASRMatch(rawTail).runes
+	if len(rawNorm) == 0 {
+		return "", "", false
+	}
+	cumNorm := normalizeASRMatch(cumulative)
+	if len(cumNorm.runes) < len(rawNorm) {
+		return "", "", false
+	}
+	offset := len(cumNorm.runes) - len(rawNorm)
+	for i := range rawNorm {
+		if cumNorm.runes[offset+i] != rawNorm[i] {
+			return "", "", false
+		}
+	}
+	cut := cumNorm.starts[offset]
+	clean = strings.TrimRight(cumulative[:cut], " \t\r\n")
+	tail = strings.TrimLeft(strings.TrimRight(cumulative[cut:], " \t\r\n"), " \t\r\n")
+	if tail == "" || len(normalizeASRMatch(clean).runes) == 0 {
+		return "", "", false
+	}
+	return clean, tail, true
+}
+
+// extractStreamingTail 检查 results[1:] 中的原始流式轨，并结合优化分段轨的
+// 结束时间做边界安全校验；仅非终稿 Optimized 帧调用。
+func extractStreamingTail(results []asrResultTrack, cumulative string) (string, string) {
+	if len(results) < 2 {
+		return cumulative, ""
+	}
+	hasOptSegEnd := false
+	var optSegEnd float64
+	for _, track := range results[1:] {
+		if track.Extra.NonstreamResult && track.StreamASRFinish != nil && track.EndTime != nil {
+			if !hasOptSegEnd || *track.EndTime > optSegEnd {
+				optSegEnd = *track.EndTime
+				hasOptSegEnd = true
+			}
+		}
+	}
+
+	candIdx := -1
+	candHasStart := false
+	var candStart float64
+	for i := 1; i < len(results); i++ {
+		track := results[i]
+		if track.StreamASRFinish == nil || track.Extra.NonstreamResult || track.Text == "" {
+			continue
+		}
+		if track.IsVADFinished != nil && *track.IsVADFinished {
+			continue
+		}
+		if candIdx < 0 {
+			candIdx = i
+			candHasStart = track.StartTime != nil
+			if track.StartTime != nil {
+				candStart = *track.StartTime
+			}
+			continue
+		}
+		if track.StartTime != nil && (!candHasStart || *track.StartTime > candStart) {
+			candIdx = i
+			candHasStart = true
+			candStart = *track.StartTime
+		}
+	}
+	if candIdx < 0 {
+		return cumulative, ""
+	}
+	if hasOptSegEnd && (!candHasStart || candStart < optSegEnd-0.01) {
+		return cumulative, ""
+	}
+	clean, tail, ok := splitStreamingTail(cumulative, results[candIdx].Text)
+	if !ok {
+		return cumulative, ""
+	}
+	return clean, tail
+}
+
 func (c *Client) handleMessage(gen uint64, raw []byte) {
 	fr, err := sami.DecodeResponse(raw)
 	if err != nil {
@@ -464,16 +586,8 @@ func (c *Client) handleMessage(gen uint64, raw []byte) {
 		}
 
 		var resp struct {
-			Results []struct {
-				Text          string `json:"text"`
-				IsInterim     *bool  `json:"is_interim"`
-				IsVADFinished *bool  `json:"is_vad_finished"`
-				Extra         struct {
-					NonstreamResult bool `json:"nonstream_result"`
-					SeqID           int  `json:"seq_id"`
-				} `json:"extra"`
-			} `json:"results"`
-			Extra struct {
+			Results []asrResultTrack `json:"results"`
+			Extra   struct {
 				PacketNumber int  `json:"packet_number"`
 				VADStart     bool `json:"vad_start"`
 			} `json:"extra"`
@@ -505,11 +619,18 @@ func (c *Client) handleMessage(gen uint64, raw []byte) {
 		// 终稿或 extra.nonstream_result=true 的优化非流式结果；优化非流式结果
 		// （is_interim=true）仍可能被下一句修正，因此不改变 isFinal 语义。
 		optimized := isFinal || r.Extra.NonstreamResult
+		streamingTail := ""
+		if optimized && !isFinal {
+			if clean, tail := extractStreamingTail(resp.Results, r.Text); tail != "" {
+				r.Text = clean
+				streamingTail = tail
+			}
+		}
 		if isFinal {
 			log.Printf("[FINAL] %d chars", len([]rune(r.Text)))
 			c.pushResult(ASRResult{Type: RespFinalResult, Text: r.Text, IsFinal: true, Optimized: optimized, ConnID: gen})
 		} else {
-			c.pushResult(ASRResult{Type: RespInterimResult, Text: r.Text, IsFinal: false, Optimized: optimized, ConnID: gen})
+			c.pushResult(ASRResult{Type: RespInterimResult, Text: r.Text, IsFinal: false, Optimized: optimized, StreamingTail: streamingTail, ConnID: gen})
 		}
 	}
 }

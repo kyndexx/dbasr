@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"online_asr_go/asr"
@@ -143,8 +144,269 @@ func overlapSuffixPrefix(prev, next string) (n int, nextByte int) {
 	return 0, 0
 }
 
+func subtitleIsTrimPunct(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsPunct(r)
+}
+
+type subtitleNormalizedText struct {
+	runes  []rune
+	starts []int // 字节起始偏移（相对原字符串）
+	ends   []int // 字节结束偏移（相对原字符串）
+}
+
+func subtitleNormalizeText(s string) subtitleNormalizedText {
+	var out subtitleNormalizedText
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if size <= 0 {
+			size = 1
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			out.runes = append(out.runes, unicode.ToLower(r))
+			out.starts = append(out.starts, i)
+			out.ends = append(out.ends, i+size)
+		}
+		i += size
+	}
+	return out
+}
+
+func subtitleNormLCP(a, b []rune) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func trimSubtitleLeadingPunct(s string) string {
+	return strings.TrimLeftFunc(s, subtitleIsTrimPunct)
+}
+
+func subtitleEndsSentencePunct(s string) bool {
+	s = strings.TrimRightFunc(s, unicode.IsSpace)
+	if s == "" {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(s)
+	switch r {
+	case '.', '!', '?', '。', '！', '？', '…':
+		return true
+	}
+	return false
+}
+
+// stripNormalizedPrefix 去掉 streaming 开头与 target 相同的归一化前缀，
+// 返回剩余原始尾部（去除前导空白/标点）。若 streaming 是明显更短的
+// 回放前缀（>=4 个归一化字符），视为仍在稳定文本覆盖范围内返回空尾。
+func stripNormalizedPrefix(streaming, target string) (tail string, ok bool) {
+	streamNorm := subtitleNormalizeText(streaming)
+	targetNorm := subtitleNormalizeText(target)
+	lcp := subtitleNormLCP(streamNorm.runes, targetNorm.runes)
+	if lcp == len(targetNorm.runes) {
+		if len(targetNorm.runes) == 0 {
+			return trimSubtitleLeadingPunct(streaming), true
+		}
+		remainder := streaming[streamNorm.ends[len(targetNorm.runes)-1]:]
+		return trimSubtitleLeadingPunct(remainder), true
+	}
+	if lcp == len(streamNorm.runes) && len(streamNorm.runes) < len(targetNorm.runes) && len(streamNorm.runes) >= 4 {
+		// 很短且以句末标点结尾的流式尾部（如 "Every." / "The." / "A."）即使
+		// 恰好是稳定文本的归一化前缀，也应作为新尾部显示而不是吞掉。
+		if len(streamNorm.runes) <= 5 && subtitleEndsSentencePunct(streaming) {
+			return "", false
+		}
+		return "", true
+	}
+	return "", false
+}
+
+// stripNormalizedSuffixPrefixOverlap 寻找 stable 归一化后缀与 streaming
+// 归一化前缀的最大重叠（n >= 2，后缀最多回看 maxMergeOverlapRunes）。
+func stripNormalizedSuffixPrefixOverlap(streaming, stable string) (tail string, ok bool) {
+	streamNorm := subtitleNormalizeText(streaming)
+	stableNorm := subtitleNormalizeText(stable)
+	if len(streamNorm.runes) == 0 || len(stableNorm.runes) == 0 {
+		return "", false
+	}
+	start := len(stableNorm.runes) - maxMergeOverlapRunes
+	if start < 0 {
+		start = 0
+	}
+	maxN := len(streamNorm.runes)
+	if avail := len(stableNorm.runes) - start; avail < maxN {
+		maxN = avail
+	}
+	for n := maxN; n >= 2; n-- {
+		stableSuffix := stableNorm.runes[len(stableNorm.runes)-n:]
+		match := true
+		for i := 0; i < n; i++ {
+			if stableSuffix[i] != streamNorm.runes[i] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		if n == len(streamNorm.runes) {
+			return "", true
+		}
+		remainder := streaming[streamNorm.ends[n-1]:]
+		return trimSubtitleLeadingPunct(remainder), true
+	}
+	return "", false
+}
+
+// stripReplayOverlap 识别新会话流式文本对 committed 末尾的回放/识别波动。
+func stripReplayOverlap(streaming, committed string) (tail string, ok bool) {
+	streamNorm := subtitleNormalizeText(streaming)
+	if len(streamNorm.runes) < 2 {
+		return "", false
+	}
+	committedNorm := subtitleNormalizeText(committed)
+	if len(committedNorm.runes) == 0 {
+		return "", false
+	}
+	start := len(committedNorm.runes) - maxMergeOverlapRunes
+	if start < 0 {
+		start = 0
+	}
+	bestL := 0
+	bestO := -1
+	for o := start; o < len(committedNorm.runes); o++ {
+		l := subtitleNormLCP(committedNorm.runes[o:], streamNorm.runes)
+		if l > bestL || (l == bestL && o > bestO) {
+			bestL = l
+			bestO = o
+		}
+	}
+	if bestO < 0 || bestL <= 0 {
+		return "", false
+	}
+	avail := len(committedNorm.runes) - bestO
+	minLen := len(streamNorm.runes)
+	if avail < minLen {
+		minLen = avail
+	}
+	if bestL >= 2 && bestL == minLen {
+		if len(streamNorm.runes) <= avail {
+			return "", true
+		}
+		remainder := streaming[streamNorm.ends[avail-1]:]
+		return trimSubtitleLeadingPunct(remainder), true
+	}
+	if bestL >= 4 && float64(bestL) >= 0.6*float64(minLen) {
+		if len(streamNorm.runes) <= avail {
+			return "", true
+		}
+		remainder := streaming[streamNorm.ends[bestL-1]:]
+		return trimSubtitleLeadingPunct(remainder), true
+	}
+	return "", false
+}
+
+// provisionalTailFromStreaming 根据稳定文本（committed/segment）从流式累计
+// 文本中提取仅用于显示的临时尾部；绝不修改稳定文本或进入翻译。
+func provisionalTailFromStreaming(committed, segment, streaming string) string {
+	if streaming == "" {
+		return ""
+	}
+	full := mergeSegmentText(committed, segment)
+	if segment != "" {
+		if tail, ok := stripNormalizedPrefix(streaming, segment); ok {
+			return tail
+		}
+		if committed != "" {
+			if tail, ok := stripNormalizedPrefix(streaming, full); ok {
+				return tail
+			}
+		}
+		if tail, ok := stripNormalizedSuffixPrefixOverlap(streaming, full); ok {
+			return tail
+		}
+		return streaming
+	}
+	if committed == "" {
+		return streaming
+	}
+	if tail, ok := stripNormalizedPrefix(streaming, committed); ok {
+		return tail
+	}
+	if tail, ok := stripReplayOverlap(streaming, committed); ok {
+		return tail
+	}
+	return streaming
+}
+
+func normalizedSuffixPrefixOverlap(prev, next string) (n int, nextByte int, ok bool) {
+	if prev == "" || next == "" {
+		return 0, 0, false
+	}
+	prevNorm := subtitleNormalizeText(prev)
+	nextNorm := subtitleNormalizeText(next)
+	if len(prevNorm.runes) == 0 || len(nextNorm.runes) == 0 {
+		return 0, 0, false
+	}
+	maxN := len(prevNorm.runes)
+	if maxN > maxMergeOverlapRunes {
+		maxN = maxMergeOverlapRunes
+	}
+	if len(nextNorm.runes) < maxN {
+		maxN = len(nextNorm.runes)
+	}
+	for n := maxN; n >= 2; n-- {
+		prevStart := len(prevNorm.runes) - n
+		match := true
+		for i := 0; i < n; i++ {
+			if prevNorm.runes[prevStart+i] != nextNorm.runes[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return n, nextNorm.ends[n-1], true
+		}
+	}
+	return 0, 0, false
+}
+
+// mergeSegmentTextNormalized 在精确重叠失败后，用忽略大小写/空白/标点的
+// 归一化后缀-前缀重叠合并重连回放文本；避免重复整段，并保留 next 的剩余格式。
+func mergeSegmentTextNormalized(prev, next string) string {
+	if prev == "" {
+		return next
+	}
+	if next == "" {
+		return prev
+	}
+	if n, off := overlapSuffixPrefix(prev, next); n > 0 {
+		return prev + next[off:]
+	}
+	if n, off, ok := normalizedSuffixPrefixOverlap(prev, next); ok && n >= 2 {
+		remainder := next[off:]
+		if remainder == "" {
+			return prev
+		}
+		// 若 prev 已以标点结尾，去掉 next 剩余部分开头的重复标点（如 "...world." + ". These."）。
+		if last, _ := utf8.DecodeLastRuneInString(prev); unicode.IsPunct(last) {
+			remainder = strings.TrimLeftFunc(remainder, unicode.IsPunct)
+		}
+		if strings.TrimSpace(remainder) == "" {
+			return prev
+		}
+		return prev + remainder
+	}
+	return prev + next
+}
+
 // mergeSegmentText 将新一段文本 next 合并到已有文本 prev 后，检测
-// prev 后缀与 next 前缀的重叠并去掉重复部分。按 rune 比较，避免切坏 UTF-8。
+// prev 后缀与 next 前缀的重叠并去掉重复部分。按 rune 比较，避免切坏 UTF-8；
+// 精确重叠失败时回退到归一化重叠匹配（覆盖大小写/空白/标点差异的回放）。
 func mergeSegmentText(prev, next string) string {
 	if prev == "" {
 		return next
@@ -155,7 +417,7 @@ func mergeSegmentText(prev, next string) string {
 	if n, off := overlapSuffixPrefix(prev, next); n > 0 {
 		return prev + next[off:]
 	}
-	return prev + next
+	return mergeSegmentTextNormalized(prev, next)
 }
 
 func trimSuffixRunes(s string, n int) string {
@@ -465,12 +727,13 @@ type subtitleRun struct {
 	dropped       atomic.Uint64
 	captureFailed atomic.Bool
 
-	mu       sync.Mutex
-	text     subtitleTextBuffer
-	silence  silenceTracker
-	stopping bool
-	status   string
-	level    tray.OverlayLevel
+	mu          sync.Mutex
+	text        subtitleTextBuffer
+	provisional string // 仅显示的流式临时尾部；绝不进入 r.text 或翻译缓存
+	silence     silenceTracker
+	stopping    bool
+	status      string
+	level       tray.OverlayLevel
 
 	// displayMu 串行化悬浮窗/托盘字幕推送：ASR 更新与翻译异步回调
 	// 都从最新状态刷新显示，避免旧译文或旧文本覆盖新字幕。
@@ -572,14 +835,9 @@ func (r *subtitleRun) requestStop(status string, level tray.OverlayLevel) {
 		r.stopping = true
 		r.status = status
 		r.level = level
-		full := r.text.full()
+		// 停止时保留当前最优显示文本（已翻译部分 + 未翻译 fallback + 临时尾部）供复制/显示。
+		full := r.displayTextLocked()
 		translator := r.translator
-		if translator != nil {
-			// 停止时保留当前最优显示文本（已翻译部分 + 未翻译 fallback）供复制/显示。
-			full = translator.Display()
-		} else {
-			full = formatSubtitleLines(full)
-		}
 		r.mu.Unlock()
 		if translator != nil {
 			translator.Stop()
@@ -636,26 +894,53 @@ func (r *subtitleRun) pushDisplay(full string) {
 	app.SetSubtitleText(tailWindow(full, subtitleTailRunes))
 }
 
-// refreshDisplay 从最新源文本/译文缓存刷新悬浮窗与“复制全部字幕”。
+// displayTextLocked 组合稳定行（已翻译优先）与仅显示的流式临时尾部。调用方需持有 r.mu。
+func (r *subtitleRun) displayTextLocked() string {
+	var stable string
+	if r.translator != nil {
+		stable = r.translator.Display()
+	} else {
+		stable = formatSubtitleLines(r.text.full())
+	}
+	provisional := formatSubtitleLines(r.provisional)
+	if stable == "" {
+		return provisional
+	}
+	if provisional == "" {
+		return stable
+	}
+	return stable + "\n" + provisional
+}
+
+// refreshDisplay 从最新源文本/译文缓存/临时尾部刷新悬浮窗与“复制全部字幕”。
 func (r *subtitleRun) refreshDisplay() {
 	r.displayMu.Lock()
 	defer r.displayMu.Unlock()
 	r.mu.Lock()
-	full := r.text.full()
-	if r.translator != nil {
-		full = r.translator.Display()
-	} else {
-		full = formatSubtitleLines(full)
-	}
+	full := r.displayTextLocked()
 	r.mu.Unlock()
 	r.pushDisplay(full)
 }
 
+// applyStreamingResult 仅更新临时显示尾部，不修改稳定源缓冲/翻译/gotFinal。
+func (r *subtitleRun) applyStreamingResult(text string) {
+	r.mu.Lock()
+	provisional := provisionalTailFromStreaming(r.text.committed, r.text.segment, text)
+	if provisional == r.provisional {
+		r.mu.Unlock()
+		return
+	}
+	r.provisional = provisional
+	r.mu.Unlock()
+	r.refreshDisplay()
+}
+
 // applyOptimizedSegmentResult 仅接收服务端优化后的整句结果（非流式优化结果或终稿），
-// 用整体替换源缓冲并刷新分行显示/翻译。
-func (r *subtitleRun) applyOptimizedSegmentResult(text string) {
+// 用整体替换源缓冲并刷新分行显示/翻译；StreamingTail 作为仅显示的临时尾部。
+func (r *subtitleRun) applyOptimizedSegmentResult(text, streamingTail string) {
 	r.mu.Lock()
 	full := r.text.setSegment(text)
+	r.provisional = strings.TrimSpace(streamingTail)
 	if r.translator != nil {
 		r.translator.UpdateOptimized(full)
 	}
@@ -665,9 +950,10 @@ func (r *subtitleRun) applyOptimizedSegmentResult(text string) {
 }
 
 // commitSegment 将当前会话文本合并进完整字幕，返回更新后的完整文本。
-// override 为空时使用当前段文本。
+// override 为空时使用当前段文本；提交后清除仅显示的流式临时尾部。
 func (r *subtitleRun) commitSegment(override string) string {
 	r.mu.Lock()
+	r.provisional = ""
 	full := r.text.commitSegment(override)
 	if r.translator != nil {
 		r.translator.UpdateOptimized(full)
@@ -677,10 +963,37 @@ func (r *subtitleRun) commitSegment(override string) string {
 	return full
 }
 
+func (r *subtitleRun) clearProvisional() {
+	r.mu.Lock()
+	r.provisional = ""
+	r.mu.Unlock()
+}
+
 func (r *subtitleRun) currentSegment() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.text.segment
+}
+
+func (r *subtitleRun) currentProvisional() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.provisional
+}
+
+// finishCommitText 计算 FinishSession/轮换收尾要提交的当前段文本：
+// FinishSession 失败/返回空时用临时流式尾部兜底，避免丢弃已显示内容。
+func (r *subtitleRun) finishCommitText(res string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := r.text.segment
+	latest := pickFinishSegmentText(current, res)
+	if strings.TrimSpace(res) == "" {
+		if prov := strings.TrimSpace(r.provisional); prov != "" {
+			latest = mergeSegmentText(current, prov)
+		}
+	}
+	return latest
 }
 
 func (r *subtitleRun) shouldRotate(now time.Time, sessionStart time.Time, gotFinal bool) (bool, string) {
@@ -964,7 +1277,7 @@ func (r *subtitleRun) loop() {
 			if ferr != nil {
 				log.Printf("[SUB][FINISH] error: %v", ferr)
 			}
-			latest := pickFinishSegmentText(r.currentSegment(), res)
+			latest := r.finishCommitText(res)
 			r.commitSegment(latest)
 			return
 
@@ -976,7 +1289,7 @@ func (r *subtitleRun) loop() {
 			if ferr != nil {
 				log.Printf("[SUB][ROTATE] finish error: %v", ferr)
 			}
-			latest := pickFinishSegmentText(r.currentSegment(), res)
+			latest := r.finishCommitText(res)
 			r.commitSegment(latest)
 			oldest := r.hist.oldest()
 			startAt := subtitleReplayStart(boundary, oldest, subtitleReplayFrames)
@@ -993,6 +1306,7 @@ func (r *subtitleRun) loop() {
 			// 重连取消在途翻译请求；源文本缓冲与已完成句译文缓存保留。
 			r.cancelTranslationInFlight()
 			boundary := cs.cursor
+			r.clearProvisional()
 			r.commitSegment("")
 			oldest := r.hist.oldest()
 			nextStart = subtitleReplayStart(boundary, oldest, subtitleReplayFrames)
@@ -1042,13 +1356,14 @@ func (r *subtitleRun) handleResult(cs *subtitleConnState, res asr.ASRResult) boo
 			return false
 		}
 		cs.gotResult = true
-		// 实时字幕只展示/翻译服务端优化后的整句（extra.nonstream_result 或终稿），
-		// 忽略流式中间态，避免识别文字不断改写导致字幕来回跳动。
+		// 实时字幕稳定行只由服务端优化后的整句（extra.nonstream_result 或终稿）驱动；
+		// 普通流式中间态仅生成底部临时尾部，绝不进入稳定缓冲/翻译或标记 gotFinal。
 		if !res.Optimized && res.Type != asr.RespFinalResult {
+			r.applyStreamingResult(res.Text)
 			return false
 		}
 		cs.gotFinal = true
-		r.applyOptimizedSegmentResult(res.Text)
+		r.applyOptimizedSegmentResult(res.Text, res.StreamingTail)
 	case asr.RespError:
 		log.Printf("[SUB][ERR] %s", res.Error)
 		cs.lastErr = errors.New(res.Error)
