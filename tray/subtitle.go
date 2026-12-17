@@ -53,6 +53,8 @@ func (a *App) ShowSubtitleOverlay(status, text string, level OverlayLevel) {
 	if post {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+	// 字幕窗出现时关闭启动/剪贴板 Toast，避免遮挡或重复提示。
+	a.postToastDismiss()
 	if notifyTray && a.hwnd != 0 {
 		procPostMessageW.Call(a.hwnd, WM_TRAY_UPDATE, 0, 0)
 	}

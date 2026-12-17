@@ -238,6 +238,11 @@ type overlayLayout struct {
 	opacity      float64
 	headerH      int32
 	headerGap    int32
+
+	finishable    bool
+	finishBtn     RECT
+	finishBtnGap  int32
+	finishCenterY float64
 }
 
 type textMask struct {
@@ -261,7 +266,7 @@ var glassNoise = func() [64 * 64]float64 {
 	return t
 }()
 
-func (a *App) overlayLayoutFor(subtitle bool) overlayLayout {
+func (a *App) overlayLayoutFor(subtitle, finishable bool) overlayLayout {
 	fontSize := store.SubtitleDefaultFontSize
 	lines := store.SubtitleDefaultLines
 	cardWLogical := int32(store.SubtitleDefaultWidth)
@@ -287,7 +292,9 @@ func (a *App) overlayLayoutFor(subtitle bool) overlayLayout {
 	} else {
 		opacity = 0.5
 	}
+	finish := finishable && !subtitle
 	if a.layoutCacheValid && a.layoutCache.dpi == a.dpi && a.layoutCache.subtitle == subtitle &&
+		a.layoutCache.finishable == finish &&
 		a.layoutCache.fontSize == fontSize && a.layoutCache.lines == lines &&
 		a.layoutCache.cardWLogical == cardWLogical && a.layoutCache.opacity == clamp01(opacity) {
 		return a.layoutCache
@@ -309,6 +316,10 @@ func (a *App) overlayLayoutFor(subtitle bool) overlayLayout {
 		rightSlotW = 0
 		rightGap = 0
 		padV = a.scale(14)
+	}
+	if finish {
+		rightSlotW = a.scale(64)
+		rightGap = a.scale(8)
 	}
 	rightEdge := shadowPad + cardW - padRight
 	textLeft := shadowPad + padLeft + indW + textGap
@@ -344,6 +355,24 @@ func (a *App) overlayLayoutFor(subtitle bool) overlayLayout {
 	}
 	winW := cardW + 2*shadowPad
 	winH := int32(math.Ceil(maxCardH)) + 2*shadowPad
+	finishBtnGap := int32(0)
+	finishCenterY := 0.0
+	var finishBtn RECT
+	if finish {
+		btnW := a.scale(72)
+		btnH := a.scale(36)
+		finishBtnGap = a.scale(8)
+		cardBottom := winH - shadowPad
+		finishCenterY = float64(cardBottom) - compactH/2
+		btnTop := int32(math.Round(finishCenterY - float64(btnH)/2))
+		finishBtn = RECT{
+			Left:   rightEdge - btnW,
+			Top:    btnTop,
+			Right:  rightEdge,
+			Bottom: btnTop + btnH,
+		}
+		textRight = finishBtn.Left - finishBtnGap - rightSlotW - rightGap
+	}
 	lay := overlayLayout{
 		dpi:          a.dpi,
 		unit:         u,
@@ -374,6 +403,11 @@ func (a *App) overlayLayoutFor(subtitle bool) overlayLayout {
 		opacity:      clamp01(opacity),
 		headerH:      headerH,
 		headerGap:    headerGap,
+
+		finishable:    finish,
+		finishBtn:     finishBtn,
+		finishBtnGap:  finishBtnGap,
+		finishCenterY: finishCenterY,
 	}
 	a.layoutCache = lay
 	a.layoutCacheValid = true
@@ -432,7 +466,7 @@ func createUIFont(height int32, weight, charset uintptr, face *uint16) uintptr {
 }
 
 func (a *App) deleteFonts() {
-	for _, p := range []*uintptr{&a.hwndFont, &a.hwndSubFont, &a.hwndHintFont, &a.hwndStatusFont, &a.hwndTimeFont} {
+	for _, p := range []*uintptr{&a.hwndFont, &a.hwndSubFont, &a.hwndHintFont, &a.hwndStatusFont, &a.hwndTimeFont, &a.hwndBtnFont} {
 		if *p != 0 {
 			procDeleteObject.Call(*p)
 			*p = 0
@@ -454,6 +488,7 @@ func (a *App) recreateFonts() {
 	a.hwndSubFont = createUIFont(-a.scale(int32(subSize)), 600, 134, face)
 	a.hwndHintFont = createUIFont(-a.scale(13), 500, 134, face)
 	a.hwndStatusFont = createUIFont(-a.scale(11), 600, 134, face)
+	a.hwndBtnFont = createUIFont(-a.scale(13), 600, 134, face)
 	mono := utf16Ptr("Segoe UI")
 	a.hwndTimeFont = createUIFont(-a.scale(11), 600, 1, mono)
 	a.layoutCacheValid = false
@@ -498,6 +533,8 @@ func (a *App) fontSpecFor(font uintptr) (overlayFontSpec, bool) {
 		return overlayFontSpec{height: -a.scale(11), weight: 600, charset: 134, face: "Microsoft YaHei UI"}, true
 	case a.hwndTimeFont:
 		return overlayFontSpec{height: -a.scale(11), weight: 600, charset: 1, face: "Segoe UI"}, true
+	case a.hwndBtnFont:
+		return overlayFontSpec{height: -a.scale(13), weight: 600, charset: 134, face: "Microsoft YaHei UI"}, true
 	}
 	return overlayFontSpec{}, false
 }
@@ -1377,12 +1414,19 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 		}
 	}
 
+	rightBoundary := lay.rightEdge
+	rightMidY := cyMid
+	if lay.finishable {
+		rightBoundary = lay.finishBtn.Left - lay.finishBtnGap
+		rightMidY = lay.finishCenterY
+	}
+
 	if timerText != "" && a.hwndTimeFont != 0 {
 		cm := a.getSmallMask(2, a.hwndTimeFont, timerText, false, 0)
 		if cm != nil && cm.mask != nil {
 			natural := cm.mask.w - 2
-			dx := int(lay.rightEdge) - natural
-			dy := int(math.Round(cyMid - float64(cm.mask.h)/2))
+			dx := int(rightBoundary) - natural
+			dy := int(math.Round(rightMidY - float64(cm.mask.h)/2))
 			blendMask(pix, winW, winH, cm.mask, dx, dy, 222, 228, 238, 0.64)
 		}
 	}
@@ -1391,8 +1435,8 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 		cm := a.getSmallMask(3, a.hwndStatusFont, chip, false, lay.rightSlotW)
 		if cm != nil && cm.mask != nil {
 			natural := cm.mask.w - 2
-			dx := int(lay.rightEdge) - natural
-			dy := int(math.Round(cyMid - float64(cm.mask.h)/2))
+			dx := int(rightBoundary) - natural
+			dy := int(math.Round(rightMidY - float64(cm.mask.h)/2))
 			blendMask(pix, winW, winH, cm.mask, dx, dy, accent.r, accent.g, accent.b, 0.92)
 		}
 	}
@@ -1556,7 +1600,7 @@ func (a *App) renderOverlay() {
 	if !st.Visible {
 		return
 	}
-	lay := a.overlayLayoutFor(st.Subtitle)
+	lay := a.overlayLayoutFor(st.Subtitle, st.Finishable)
 	if !a.ensureLayerSurface(lay.winW, lay.winH) {
 		return
 	}

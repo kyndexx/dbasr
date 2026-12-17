@@ -64,6 +64,8 @@ var (
 	procReleaseCapture           = user32.NewProc("ReleaseCapture")
 	procLoadCursorW              = user32.NewProc("LoadCursorW")
 	procSetCursor                = user32.NewProc("SetCursor")
+	procTrackMouseEvent          = user32.NewProc("TrackMouseEvent")
+	procGetDpiForWindow          = user32.NewProc("GetDpiForWindow")
 	procGetDpiForSystem          = user32.NewProc("GetDpiForSystem")
 	procSetProcessDpiContext     = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware       = user32.NewProc("SetProcessDPIAware")
@@ -138,6 +140,8 @@ const (
 	WM_UPDATE_OVERLAY = WM_USER + 103
 	WM_TRAYICON       = WM_USER + 104
 	WM_TRAY_UPDATE    = WM_USER + 105
+	WM_TOAST_UPDATE   = WM_USER + 106
+	WM_TOAST_DISMISS  = WM_USER + 107
 
 	WM_ERASEBKGND     = 0x0014
 	WM_NCHITTEST      = 0x0084
@@ -148,6 +152,7 @@ const (
 	WM_MOUSEMOVE      = 0x0200
 	WM_LBUTTONDOWN    = 0x0201
 	WM_LBUTTONUP      = 0x0202
+	WM_MOUSELEAVE     = 0x02A3
 	WM_CAPTURECHANGED = 0x0215
 	WM_MOUSEACTIVATE  = 0x0021
 
@@ -167,13 +172,17 @@ const (
 	DT_END_ELLIPSIS = 0x00008000
 	DT_NOPREFIX     = 0x00000800
 
-	SW_HIDE        = 0
-	SW_SHOW        = 5
-	SWP_NOSIZE     = 0x0001
-	SWP_NOMOVE     = 0x0002
-	SWP_NOZORDER   = 0x0004
-	SWP_NOACTIVATE = 0x0010
-	HWND_TOPMOST   = ^uintptr(0)
+	SW_HIDE           = 0
+	SW_SHOWNOACTIVATE = 4
+	SW_SHOW           = 5
+	SWP_NOSIZE        = 0x0001
+	SWP_NOMOVE        = 0x0002
+	SWP_NOZORDER      = 0x0004
+	SWP_NOACTIVATE    = 0x0010
+	SWP_SHOWWINDOW    = 0x0040
+	HWND_TOPMOST      = ^uintptr(0)
+
+	TME_LEAVE = 0x0002
 
 	INPUT_KEYBOARD    = 1
 	KEYEVENTF_KEYUP   = 2
@@ -194,6 +203,7 @@ const (
 	HTCLIENT      = 1
 	MA_NOACTIVATE = 3
 	IDC_SIZEALL   = 32644
+	IDC_HAND      = 32649
 
 	NIM_ADD     = 0
 	NIM_MODIFY  = 1
@@ -329,12 +339,13 @@ type INPUT struct {
 }
 
 type OverlayState struct {
-	Status   string
-	Text     string
-	Level    OverlayLevel
-	Anchor   uintptr
-	Visible  bool
-	Subtitle bool
+	Status     string
+	Text       string
+	Level      OverlayLevel
+	Anchor     uintptr
+	Visible    bool
+	Subtitle   bool
+	Finishable bool
 }
 
 type App struct {
@@ -371,6 +382,15 @@ type App struct {
 	overW        int32
 	overH        int32
 	overSubtitle bool
+	overBtnHwnd  uintptr
+	finishBtn    finishButtonState
+
+	// Toast 通知窗口：toastHwnd/toast 仅 UI 线程访问；pending 队列由 toastMu 保护。
+	toastHwnd  uintptr
+	toast      toastRuntime
+	toastMu    sync.Mutex
+	toastQ     toastQueue
+	toastReady bool
 
 	// 仅 UI 线程访问：字幕窗拖动与快捷键状态
 	dragActive               bool
@@ -386,6 +406,7 @@ type App struct {
 	hwndHintFont   uintptr
 	hwndStatusFont uintptr
 	hwndTimeFont   uintptr
+	hwndBtnFont    uintptr
 	measureDC      uintptr
 	layerDC        uintptr
 	layerBmp       uintptr
@@ -710,6 +731,20 @@ func (a *App) Run() error {
 	wc2.Background = 0
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc2)))
 
+	btnCls := utf16Ptr(overlayFinishButtonClass)
+	wc3 := wc2
+	wc3.ClassName = btnCls
+	wc3.WndProc = syscall.NewCallback(a.overlayFinishButtonWndProc)
+	wc3.Cursor = 0
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc3)))
+
+	toastCls := utf16Ptr(toastWindowClass)
+	wc4 := wc2
+	wc4.ClassName = toastCls
+	wc4.WndProc = syscall.NewCallback(a.toastWndProc)
+	wc4.Cursor = 0
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc4)))
+
 	hwnd, _, _ := procCreateWindowExW.Call(0,
 		uintptr(unsafe.Pointer(clsName)), 0, 0,
 		0, 0, 0, 0, 0, 0, instance, 0)
@@ -721,13 +756,17 @@ func (a *App) Run() error {
 	// 读取字幕配置（仅内存；缺失/非法回退默认），预创建隐藏悬浮窗
 	a.loadSubtitleConfig()
 
-	// 预创建隐藏悬浮窗，首次热键零延迟显示
+	// 预创建隐藏悬浮窗、完成按钮与 Toast 窗口，首次热键零延迟显示
 	a.ensureOverlayWindow()
+	a.ensureOverlayFinishButtonWindow()
+	a.ensureToastWindow()
 
 	LoadHotkeyConfig()
 	a.registerHotkeyWithFallback(hwnd)
 	a.registerSubtitleHotkeyWithFallback(hwnd)
-	a.addTrayIcon()
+	if a.addTrayIcon() && a.ToastAvailable() {
+		a.ShowStartupToast()
+	}
 
 	var msg MSG
 	for {
@@ -781,24 +820,63 @@ func (a *App) registerHotkeyWithFallback(hwnd uintptr) {
 	log.Printf("[ERROR] Could not register any hotkey!")
 }
 
+// stopRecordingLocked 只在调用方持有 a.mu 时调用。
+// requireFinishable 为 true 时仅允许“完成”按钮在录音/可完成状态下停止。
+func (a *App) stopRecordingLocked(requireFinishable bool) (onStop func(), postOverlay bool, ok bool) {
+	if !a.recording {
+		return nil, false, false
+	}
+	if requireFinishable && (!a.overlay.Finishable || a.overlay.Subtitle) {
+		return nil, false, false
+	}
+	a.recording = false
+	if a.overlay.Finishable {
+		a.overlay.Finishable = false
+		postOverlay = a.postOverlayUpdateLocked()
+	}
+	return a.onStop, postOverlay, true
+}
+
+// afterStopRequested 在停止标志已原子更新后执行 UI 侧收尾与回调。
+func (a *App) afterStopRequested(onStop func(), postOverlay bool) {
+	a.hideFinishButtonUI()
+	if postOverlay && a.hwnd != 0 {
+		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
+	}
+	a.updateTrayIcon()
+	if onStop != nil {
+		go onStop()
+	}
+}
+
 func (a *App) handleToggle() {
 	a.mu.Lock()
-	rec := a.recording
-	a.recording = !rec
+	if a.recording {
+		onStop, postOverlay, _ := a.stopRecordingLocked(false)
+		a.mu.Unlock()
+		a.afterStopRequested(onStop, postOverlay)
+		return
+	}
+	a.recording = true
 	onStart := a.onStart
-	onStop := a.onStop
 	a.mu.Unlock()
 
 	a.updateTrayIcon()
-	if rec {
-		if onStop != nil {
-			go onStop()
-		}
-	} else {
-		if onStart != nil {
-			go onStart()
-		}
+	if onStart != nil {
+		go onStart()
 	}
+}
+
+// finishFromButton 是听写悬浮窗“完成”按钮的 stop-only 入口，仅 UI 线程调用。
+func (a *App) finishFromButton() bool {
+	a.mu.Lock()
+	onStop, postOverlay, ok := a.stopRecordingLocked(true)
+	a.mu.Unlock()
+	if !ok {
+		return false
+	}
+	a.afterStopRequested(onStop, postOverlay)
+	return true
 }
 
 func (a *App) wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
@@ -813,6 +891,12 @@ func (a *App) wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 	case WM_UPDATE_OVERLAY:
 		a.handleOverlayUpdate()
 		return 0
+	case WM_TOAST_UPDATE:
+		a.handleToastUpdate(uint64(wParam))
+		return 0
+	case WM_TOAST_DISMISS:
+		a.handleToastDismiss(uint64(wParam))
+		return 0
 	case WM_TRAY_UPDATE:
 		a.updateTrayIcon()
 		return 0
@@ -826,6 +910,7 @@ func (a *App) wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 		return 0
 	case WM_DESTROY:
 		a.removeTrayIcon()
+		a.cleanupToast()
 		a.cleanupUI()
 		procPostQuitMessage.Call(0)
 		return 0
@@ -885,7 +970,7 @@ func (a *App) trayTip(recording bool) string {
 	return "豆包语音输入 (" + hotkeyCfg.Key + " 听写 / " + subKey + " 字幕)"
 }
 
-func (a *App) addTrayIcon() {
+func (a *App) addTrayIcon() bool {
 	desired := getSystemMetrics(SM_CXSMICON)
 	if desired <= 0 {
 		desired = 16
@@ -913,10 +998,11 @@ func (a *App) addTrayIcon() {
 	r, _, _ := procShellNotifyIconW.Call(NIM_ADD, uintptr(unsafe.Pointer(&nid)))
 	if r == 0 {
 		log.Printf("[TRAY] add icon failed")
-		return
+		return false
 	}
 	a.trayAdded = true
 	log.Printf("[TRAY] icon added (size=%d)", desired)
+	return true
 }
 
 func (a *App) updateTrayIcon() {
@@ -1070,6 +1156,8 @@ func (a *App) ShowOverlayAt(status, text string, level OverlayLevel, anchor uint
 	if post {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+	// 听写悬浮窗出现时让位关闭任何 Toast（启动或上一次剪贴板提示）。
+	a.postToastDismiss()
 }
 
 func (a *App) UpdateOverlay(status, text string, level OverlayLevel) {
@@ -1078,6 +1166,26 @@ func (a *App) UpdateOverlay(status, text string, level OverlayLevel) {
 	a.overlay.Text = text
 	a.overlay.Level = level
 	a.overlay.Visible = true
+	a.overlay.Finishable = false
+	post := a.postOverlayUpdateLocked()
+	a.mu.Unlock()
+	if post {
+		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
+	}
+}
+
+// SetOverlayFinishable 控制听写录制中是否显示可点击的“完成”按钮。
+// 由任意 goroutine 调用；悬浮窗隐藏或处于字幕模式时强制关闭。
+func (a *App) SetOverlayFinishable(on bool) {
+	a.mu.Lock()
+	if a.overlay.Subtitle || !a.overlay.Visible {
+		on = false
+	}
+	if a.overlay.Finishable == on {
+		a.mu.Unlock()
+		return
+	}
+	a.overlay.Finishable = on
 	post := a.postOverlayUpdateLocked()
 	a.mu.Unlock()
 	if post {
@@ -1141,6 +1249,7 @@ func (a *App) HideOverlay() {
 		return
 	}
 	a.overlay.Visible = false
+	a.overlay.Finishable = false
 	post := a.postOverlayUpdateLocked()
 	a.mu.Unlock()
 	if post {
@@ -1152,7 +1261,15 @@ func (a *App) ResetRecording() {
 	a.mu.Lock()
 	was := a.recording
 	a.recording = false
+	postOverlay := false
+	if a.overlay.Finishable {
+		a.overlay.Finishable = false
+		postOverlay = a.postOverlayUpdateLocked()
+	}
 	a.mu.Unlock()
+	if postOverlay {
+		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
+	}
 	if was && a.hwnd != 0 {
 		procPostMessageW.Call(a.hwnd, WM_TRAY_UPDATE, 0, 0)
 	}
@@ -1400,6 +1517,74 @@ func restoreClipboard(snap clipboardSnapshot, seq uintptr) {
 	}
 }
 
+// —— 听写结果输入投递 API ——
+
+type InputResult int
+
+const (
+	InputInserted InputResult = iota
+	InputNotInserted
+)
+
+const (
+	InputFailWindowChanged = "窗口已切换"
+	InputFailPaste         = "无法粘贴"
+)
+
+var errForegroundChanged = errors.New("foreground window changed")
+
+// SendTextToTarget 仅当目标窗口仍在前台时派发输入。
+// 不会用无法报告失败的 keybd_event 兜底；前台切换或 SendInput 失败均返回 InputNotInserted。
+func SendTextToTarget(text string, target uintptr) (InputResult, string) {
+	if text == "" {
+		return InputInserted, ""
+	}
+	if target == 0 {
+		return InputNotInserted, ""
+	}
+	if GetForegroundWindow() != target {
+		return InputNotInserted, InputFailWindowChanged
+	}
+	log.Printf("[SEND] %d chars", len([]rune(text)))
+
+	snap, snapErr := readClipboardSnapshot()
+	if snapErr == nil {
+		if setErr := setClipboardText(text); setErr == nil {
+			ourSeq, _, _ := procGetClipboardSeq.Call()
+			if pasteErr := pasteToTarget(target); pasteErr == nil {
+				time.Sleep(180 * time.Millisecond)
+				restoreClipboard(snap, ourSeq)
+				return InputInserted, ""
+			} else {
+				restoreClipboard(snap, ourSeq)
+				if errors.Is(pasteErr, errForegroundChanged) {
+					return InputNotInserted, InputFailWindowChanged
+				}
+				log.Printf("[CLIP] fallback to unicode: %v", pasteErr)
+			}
+		} else {
+			log.Printf("[CLIP] fallback to unicode: %v", setErr)
+		}
+	} else if errors.Is(snapErr, errClipboardUnsupported) {
+		log.Printf("[CLIP] unsupported formats, using unicode: %v", snapErr)
+	} else {
+		log.Printf("[CLIP] snapshot failed, using unicode: %v", snapErr)
+	}
+
+	if GetForegroundWindow() != target {
+		return InputNotInserted, InputFailWindowChanged
+	}
+	if uerr := sendTextUnicodeToTarget(text, target); uerr == nil {
+		return InputInserted, ""
+	} else {
+		log.Printf("[SEND] unicode failed: %v", uerr)
+		if errors.Is(uerr, errForegroundChanged) || GetForegroundWindow() != target {
+			return InputNotInserted, InputFailWindowChanged
+		}
+	}
+	return InputNotInserted, InputFailPaste
+}
+
 func SendTextViaClipboard(text string) error {
 	if text == "" {
 		return nil
@@ -1439,8 +1624,12 @@ func waitModifiersReleased(maxWait time.Duration) {
 	}
 }
 
-func pasteToForeground() error {
+// pasteToTarget 在释放修饰键后再次校验前台窗口，并仅在仍为目标窗口时发送 Ctrl+V。
+func pasteToTarget(target uintptr) error {
 	waitModifiersReleased(180 * time.Millisecond)
+	if target == 0 || GetForegroundWindow() != target {
+		return errForegroundChanged
+	}
 	inputs := makeInputCtrlV()
 	sent, _, lastErr := procSendInput.Call(4, uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(INPUT{}))
 	if sent == 4 {
@@ -1449,13 +1638,20 @@ func pasteToForeground() error {
 	if errno, ok := lastErr.(syscall.Errno); ok && errno == 5 { // ERROR_ACCESS_DENIED (UIPI)
 		return fmt.Errorf("无法向目标窗口发送键盘输入（可能为管理员权限窗口）")
 	}
+	return fmt.Errorf("SendInput Ctrl+V failed: sent=%d err=%v", sent, lastErr)
+}
 
-	procKeybd_event.Call(VK_CONTROL, 0, 0, 0)
-	procKeybd_event.Call(VK_V, 0, 0, 0)
-	time.Sleep(10 * time.Millisecond)
-	procKeybd_event.Call(VK_V, 0, KEYEVENTF_KEYUP, 0)
-	procKeybd_event.Call(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-	// keybd_event 无法返回失败信息，已作为兜底执行，避免再回退造成重复输入
+func pasteToForeground() error {
+	target := GetForegroundWindow()
+	if target == 0 {
+		return fmt.Errorf("no foreground window")
+	}
+	if err := pasteToTarget(target); err != nil {
+		if errors.Is(err, errForegroundChanged) {
+			return fmt.Errorf("窗口已切换")
+		}
+		return err
+	}
 	return nil
 }
 
@@ -1480,7 +1676,7 @@ func makeInputCtrlV() [4]INPUT {
 	return inputs
 }
 
-func SendTextViaUnicode(text string) error {
+func sendTextUnicodeToTarget(text string, target uintptr) error {
 	units := utf16Units(text)
 	if len(units) == 0 {
 		return nil
@@ -1497,6 +1693,9 @@ func SendTextViaUnicode(text string) error {
 	}
 	const chunk = 64
 	for i := 0; i < len(inputs); i += chunk {
+		if target == 0 || GetForegroundWindow() != target {
+			return errForegroundChanged
+		}
 		end := i + chunk
 		if end > len(inputs) {
 			end = len(inputs)
@@ -1511,15 +1710,31 @@ func SendTextViaUnicode(text string) error {
 	return nil
 }
 
+func SendTextViaUnicode(text string) error {
+	target := GetForegroundWindow()
+	if target == 0 {
+		return fmt.Errorf("no foreground window")
+	}
+	if err := sendTextUnicodeToTarget(text, target); err != nil {
+		if errors.Is(err, errForegroundChanged) {
+			return fmt.Errorf("窗口已切换")
+		}
+		return err
+	}
+	return nil
+}
+
+// SendText 保留兼容包装：向当前前台窗口投递并返回错误。
 func SendText(text string) error {
 	if text == "" {
 		return nil
 	}
-	log.Printf("[SEND] %d chars", len([]rune(text)))
-	if err := SendTextViaClipboard(text); err == nil {
-		return nil
-	} else {
-		log.Printf("[CLIP] fallback to unicode: %v", err)
+	res, reason := SendTextToTarget(text, GetForegroundWindow())
+	if res != InputInserted {
+		if reason == "" {
+			reason = InputFailPaste
+		}
+		return fmt.Errorf("send failed: %s", reason)
 	}
-	return SendTextViaUnicode(text)
+	return nil
 }

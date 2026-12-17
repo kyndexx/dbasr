@@ -16,7 +16,7 @@ func (a *App) ensureOverlayWindow() {
 		return
 	}
 	a.recreateFonts()
-	lay := a.overlayLayoutFor(false)
+	lay := a.overlayLayoutFor(false, false)
 	exStyle := uintptr(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT)
 	cls := utf16Ptr("DoubaoIMEOverlay")
 	hwnd, _, _ := procCreateWindowExW.Call(
@@ -98,7 +98,7 @@ func (a *App) positionOverlay(st OverlayState) {
 	if a.overHwnd == 0 {
 		return
 	}
-	lay := a.overlayLayoutFor(st.Subtitle)
+	lay := a.overlayLayoutFor(st.Subtitle, st.Finishable)
 	winW := lay.winW
 	winH := lay.winH
 
@@ -137,6 +137,7 @@ func (a *App) handleOverlayUpdate() {
 		return
 	}
 	if !st.Visible {
+		a.hideFinishButtonUI()
 		procShowWindow.Call(a.overHwnd, SW_HIDE)
 		a.resetOverlayRuntime()
 		return
@@ -145,7 +146,7 @@ func (a *App) handleOverlayUpdate() {
 	a.syncOverlayExStyle(st)
 	wasVisible := a.overVisible
 	a.positionOverlay(st)
-	procShowWindow.Call(a.overHwnd, SW_SHOW)
+	procShowWindow.Call(a.overHwnd, SW_SHOWNOACTIVATE)
 	procSetWindowPos.Call(a.overHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)
 	a.overVisible = true
 	a.overSubtitle = st.Subtitle
@@ -197,10 +198,11 @@ func (a *App) handleOverlayUpdate() {
 
 	a.updateOverlayContent(st, !wasVisible)
 	a.renderOverlay()
+	a.syncFinishButtonWindow()
 }
 
 func (a *App) updateOverlayContent(st OverlayState, reset bool) {
-	lay := a.overlayLayoutFor(st.Subtitle)
+	lay := a.overlayLayoutFor(st.Subtitle, st.Finishable)
 	body := subtitleDisplayText(st, lay)
 	targetH := lay.compactH
 	maxScroll := 0.0
@@ -260,6 +262,7 @@ func (a *App) updateOverlayContent(st OverlayState, reset bool) {
 
 func (a *App) resetOverlayRuntime() {
 	a.stopAnimTimer()
+	a.hideFinishButtonUI()
 	if a.dragActive {
 		procReleaseCapture.Call()
 	}
@@ -426,9 +429,8 @@ func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) u
 		}
 		return ^uintptr(0) // HTTRANSPARENT
 	case WM_MOUSEACTIVATE:
-		if a.overSubtitle {
-			return MA_NOACTIVATE
-		}
+		// 听写与字幕悬浮窗都不应抢占前台焦点（含“悬停激活窗口”设置）。
+		return MA_NOACTIVATE
 	case WM_SETCURSOR:
 		if a.overSubtitle && a.overVisible {
 			if uint32(lParam&0xffff) == HTCLIENT && a.subtitleDragAllowed() {
@@ -498,28 +500,7 @@ func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) u
 		}
 		return 0
 	case WM_DPICHANGED:
-		dpi := int(wParam & 0xffff)
-		if dpi >= 96 {
-			a.dpi = dpi
-			a.recreateFonts()
-			a.releaseLayerSurface()
-			a.overAnchor = ^uintptr(0)
-			a.overW = -1
-			a.overH = -1
-			a.mu.Lock()
-			st := a.overlay
-			a.mu.Unlock()
-			lay := a.overlayLayoutFor(st.Subtitle)
-			procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(lay.winW), uintptr(lay.winH), SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE)
-			if a.overVisible && st.Visible {
-				a.positionOverlay(st)
-				if a.overLevel == OverlayRecording {
-					a.resetWaveform()
-				}
-				a.updateOverlayContent(st, true)
-				a.renderOverlay()
-			}
-		}
+		a.applyOverlayDPI(int(wParam & 0xffff))
 		return 0
 	case WM_DESTROY:
 		a.stopAnimTimer()
@@ -530,8 +511,42 @@ func (a *App) overlayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) u
 	return ret
 }
 
+// applyOverlayDPI 统一处理悬浮窗与“完成”按钮的 DPI 切换（两者均为 top-level 窗口）。
+func (a *App) applyOverlayDPI(dpi int) {
+	if dpi < 96 || dpi == a.dpi {
+		return
+	}
+	a.dpi = dpi
+	a.recreateFonts()
+	a.releaseFinishButtonSurface()
+	a.releaseLayerSurface()
+	a.overAnchor = ^uintptr(0)
+	a.overW = -1
+	a.overH = -1
+	if a.overHwnd == 0 {
+		return
+	}
+	a.mu.Lock()
+	st := a.overlay
+	a.mu.Unlock()
+	lay := a.overlayLayoutFor(st.Subtitle, st.Finishable)
+	procSetWindowPos.Call(a.overHwnd, 0, 0, 0, uintptr(lay.winW), uintptr(lay.winH), SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE)
+	if a.overVisible && st.Visible {
+		a.positionOverlay(st)
+		if a.overLevel == OverlayRecording {
+			a.resetWaveform()
+		}
+		a.updateOverlayContent(st, true)
+		a.renderOverlay()
+		a.syncFinishButtonWindow()
+	} else {
+		a.hideFinishButtonUI()
+	}
+}
+
 func (a *App) cleanupUI() {
 	a.stopAnimTimer()
+	a.cleanupFinishButtonUI()
 	a.overVisible = false
 	a.overSubtitle = false
 	a.dragActive = false

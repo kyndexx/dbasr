@@ -531,6 +531,7 @@ func (eng *Engine) markReady(s *session) bool {
 	}
 	eng.state = stateRecording
 	eng.app.UpdateOverlay("录音中", "请开始说话…", tray.OverlayRecording)
+	eng.app.SetOverlayFinishable(true)
 	eng.mu.Unlock()
 	log.Printf("[LATENCY] hotkey->SessionReady=%dms", time.Since(s.startedAt).Milliseconds())
 	log.Printf("[OVERLAY] Shown")
@@ -962,6 +963,140 @@ func (eng *Engine) failStart(s *session, status, detail string, canceled bool, c
 	eng.prewarm()
 }
 
+type deliveryOutcome int
+
+const (
+	deliveryInserted deliveryOutcome = iota
+	deliveryCopiedToast
+	deliveryCopiedOverlayWarning
+	deliveryCopyFailed
+	deliveryError
+	deliveryNoSpeech
+)
+
+type deliveryPlan struct {
+	outcome          deliveryOutcome
+	overlayStatus    string
+	overlayText      string
+	overlayLevel     tray.OverlayLevel
+	overlayDelay     time.Duration
+	skipScheduleHide bool
+}
+
+type deliveryOps struct {
+	foreground         func() uintptr
+	send               func(text string, target uintptr) (tray.InputResult, string)
+	copyClipboard      func(text string) error
+	setLastResult      func(text string)
+	toastAvailable     func() bool
+	hideOverlay        func()
+	showClipboardToast func(reason string, anchor uintptr) bool
+}
+
+// deliverDictationResult 是 completeSession 的纯决策/效果编排入口。
+// 所有副作用通过 ops 注入，便于单测覆盖各失败与回退路径。
+func deliverDictationResult(result string, finishErr error, target uintptr, ops deliveryOps) deliveryPlan {
+	const defaultOverlayDelay = 1600 * time.Millisecond
+	if result == "" {
+		if finishErr != nil {
+			return deliveryPlan{
+				outcome:       deliveryError,
+				overlayStatus: "识别失败",
+				overlayText:   "请检查网络后重试",
+				overlayLevel:  tray.OverlayError,
+				overlayDelay:  defaultOverlayDelay,
+			}
+		}
+		return deliveryPlan{
+			outcome:       deliveryNoSpeech,
+			overlayStatus: "未识别到语音",
+			overlayText:   "请靠近麦克风重试",
+			overlayLevel:  tray.OverlayWarning,
+			overlayDelay:  defaultOverlayDelay,
+		}
+	}
+
+	// 任何非空最终结果都先更新“上次结果”，复制/输入失败后仍可从托盘手动复制。
+	if ops.setLastResult != nil {
+		ops.setLastResult(result)
+	}
+
+	fg := uintptr(0)
+	if ops.foreground != nil {
+		fg = ops.foreground()
+	}
+
+	inserted := false
+	reason := ""
+	if target != 0 && fg == target {
+		if ops.send != nil {
+			res, r := ops.send(result, target)
+			if res == tray.InputInserted {
+				inserted = true
+			} else {
+				reason = r
+			}
+		} else {
+			reason = tray.InputFailPaste
+		}
+	} else if target != 0 {
+		reason = tray.InputFailWindowChanged
+	}
+
+	if inserted {
+		return deliveryPlan{
+			outcome:       deliveryInserted,
+			overlayStatus: "已输入",
+			overlayText:   result,
+			overlayLevel:  tray.OverlaySuccess,
+			overlayDelay:  800 * time.Millisecond,
+		}
+	}
+
+	copyErr := errors.New("clipboard helper unavailable")
+	if ops.copyClipboard != nil {
+		copyErr = ops.copyClipboard(result)
+	}
+	if copyErr == nil {
+		if ops.toastAvailable != nil && ops.toastAvailable() {
+			// 先隐藏听写悬浮窗（含完成按钮），再显示 Toast，避免重复提示与窗口叠加。
+			if ops.hideOverlay != nil {
+				ops.hideOverlay()
+			}
+			if ops.showClipboardToast != nil && ops.showClipboardToast(reason, fg) {
+				return deliveryPlan{outcome: deliveryCopiedToast, skipScheduleHide: true}
+			}
+			// Toast 入队失败：回退到悬浮窗警告（UpdateOverlay 会重新显示悬浮窗）。
+		}
+		status := "已复制到剪贴板"
+		switch reason {
+		case tray.InputFailWindowChanged:
+			status = "窗口已切换"
+		case tray.InputFailPaste:
+			status = "无法粘贴"
+		}
+		return deliveryPlan{
+			outcome:       deliveryCopiedOverlayWarning,
+			overlayStatus: status,
+			overlayText:   "结果已复制到剪贴板",
+			overlayLevel:  tray.OverlayWarning,
+			overlayDelay:  defaultOverlayDelay,
+		}
+	}
+
+	detail := "无法写入剪贴板"
+	if reason == tray.InputFailPaste {
+		detail = "请检查目标窗口权限"
+	}
+	return deliveryPlan{
+		outcome:       deliveryCopyFailed,
+		overlayStatus: "输入失败",
+		overlayText:   detail,
+		overlayLevel:  tray.OverlayError,
+		overlayDelay:  defaultOverlayDelay,
+	}
+}
+
 func (eng *Engine) completeSession(s *session, res string, err error) {
 	eng.mu.Lock()
 	if eng.sess != s {
@@ -994,29 +1129,17 @@ func (eng *Engine) completeSession(s *session, res string, err error) {
 	}
 	stopAt := s.stopTime()
 
-	delay := 1600 * time.Millisecond
-	if result != "" {
-		if target != 0 && tray.GetForegroundWindow() != target {
-			if cerr := tray.CopyToClipboard(result); cerr == nil {
-				eng.app.UpdateOverlay("窗口已切换", "结果已复制到剪贴板", tray.OverlayWarning)
-			} else {
-				eng.app.UpdateOverlay("输入失败", "无法写入剪贴板", tray.OverlayError)
-			}
-		} else if serr := tray.SendText(result); serr != nil {
-			if cerr := tray.CopyToClipboard(result); cerr == nil {
-				eng.app.UpdateOverlay("无法粘贴", "结果已复制到剪贴板", tray.OverlayWarning)
-			} else {
-				eng.app.UpdateOverlay("输入失败", "请检查目标窗口权限", tray.OverlayError)
-			}
-		} else {
-			eng.app.SetLastResult(result)
-			eng.app.UpdateOverlay("已输入", result, tray.OverlaySuccess)
-			delay = 800 * time.Millisecond
-		}
-	} else if err != nil {
-		eng.app.UpdateOverlay("识别失败", "请检查网络后重试", tray.OverlayError)
-	} else {
-		eng.app.UpdateOverlay("未识别到语音", "请靠近麦克风重试", tray.OverlayWarning)
+	plan := deliverDictationResult(result, err, target, deliveryOps{
+		foreground:         tray.GetForegroundWindow,
+		send:               tray.SendTextToTarget,
+		copyClipboard:      tray.CopyToClipboard,
+		setLastResult:      eng.app.SetLastResult,
+		toastAvailable:     eng.app.ToastAvailable,
+		hideOverlay:        eng.app.HideOverlay,
+		showClipboardToast: eng.app.ShowClipboardToast,
+	})
+	if plan.overlayStatus != "" {
+		eng.app.UpdateOverlay(plan.overlayStatus, plan.overlayText, plan.overlayLevel)
 	}
 	log.Printf("[LATENCY] stop->SendText done=%dms", time.Since(stopAt).Milliseconds())
 
@@ -1030,7 +1153,9 @@ func (eng *Engine) completeSession(s *session, res string, err error) {
 	gen := eng.gen
 	eng.app.ResetRecording()
 	eng.mu.Unlock()
-	eng.scheduleHide(gen, delay)
+	if !plan.skipScheduleHide {
+		eng.scheduleHide(gen, plan.overlayDelay)
+	}
 	eng.prewarm()
 }
 
