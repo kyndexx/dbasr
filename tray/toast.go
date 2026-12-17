@@ -483,7 +483,8 @@ func (a *App) showToastNowUI(req toastRequest) {
 	a.toastSetDPI(dpi)
 	lay := toastLayoutFor(dpi)
 	work := workAreaForAnchor(req.anchor)
-	x, y := toastPosition(work, lay, toastMarginLogical)
+	ballRect, avoidBall := a.floatingBallVisibleRect()
+	x, y := toastPositionAvoidingBall(work, lay, toastMarginLogical, ballRect, avoidBall)
 
 	rt := &a.toast
 	same := rt.phase == toastPhaseHold &&
@@ -669,7 +670,8 @@ func (a *App) handleToastDPI(dpi int) {
 	a.toastSetDPI(dpi)
 	lay := toastLayoutFor(dpi)
 	work := workAreaForAnchor(rt.req.anchor)
-	x, y := toastPosition(work, lay, toastMarginLogical)
+	ballRect, avoidBall := a.floatingBallVisibleRect()
+	x, y := toastPositionAvoidingBall(work, lay, toastMarginLogical, ballRect, avoidBall)
 	rt.lay = lay
 	rt.x, rt.y, rt.w, rt.h = x, y, lay.winW, lay.winH
 	if !a.renderToastPixels() {
@@ -679,6 +681,29 @@ func (a *App) handleToastDPI(dpi int) {
 	if rt.phase == toastPhaseIn {
 		p := clamp01(time.Since(rt.phaseStart).Seconds() / (float64(toastEnterMs) / 1000.0))
 		slide = int32(math.Round((1 - smoothstep(0, 1, p)) * float64(toastSlideLogical) * lay.unit))
+	}
+	a.applyToastLayered(slide, rt.alpha)
+	procSetWindowPos.Call(a.toastHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)
+}
+
+// repositionToastForFloatingBallUI 在悬浮球显隐或拖动结束时重新避让正在显示的 Toast。
+// 仅 UI 线程调用；Toast 未显示时直接返回。
+func (a *App) repositionToastForFloatingBallUI() {
+	rt := &a.toast
+	if rt.phase == toastPhaseIdle || a.toastHwnd == 0 {
+		return
+	}
+	work := workAreaForAnchor(rt.req.anchor)
+	ballRect, avoidBall := a.floatingBallVisibleRect()
+	x, y := toastPositionAvoidingBall(work, rt.lay, toastMarginLogical, ballRect, avoidBall)
+	if x == rt.x && y == rt.y {
+		return
+	}
+	rt.x, rt.y = x, y
+	slide := int32(0)
+	if rt.phase == toastPhaseIn {
+		p := clamp01(time.Since(rt.phaseStart).Seconds() / (float64(toastEnterMs) / 1000.0))
+		slide = int32(math.Round((1 - smoothstep(0, 1, p)) * float64(toastSlideLogical) * rt.lay.unit))
 	}
 	a.applyToastLayered(slide, rt.alpha)
 	procSetWindowPos.Call(a.toastHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)

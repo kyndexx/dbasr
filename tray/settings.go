@@ -34,6 +34,7 @@ const (
 	settingsHitLocked
 	settingsHitResetPos
 	settingsHitTranslateToChinese
+	settingsHitFloatingBall
 	settingsHitDictMicRow
 	settingsHitSubAudioRow
 	settingsHitSubAudioSwitch
@@ -283,6 +284,9 @@ type settingsLayout struct {
 	autoLbl         settingsRECT
 	autoDesc        settingsRECT
 	autoToggle      settingsRECT
+	ballLbl         settingsRECT
+	ballDesc        settingsRECT
+	ballToggle      settingsRECT
 	divider5Y       int32
 	status          settingsRECT
 	doneBtn         settingsRECT
@@ -345,6 +349,8 @@ type settingsState struct {
 	subInputName string
 	dictMicName  string
 	autoEnabled  bool
+	ballCfg      store.FloatingBallConfig
+	ballEnabled  bool
 	hover        int
 	pressed      int
 	tracking     bool
@@ -450,6 +456,9 @@ func (s *settingsState) layout() settingsLayout {
 	autoToggleW := s.scale(52)
 	autoToggleH := s.scale(28)
 	autoToggleTop := s.scale(572)
+	toggleTextGap := s.scale(12)
+	autoToggleX := leftX + colW - autoToggleW
+	ballToggleX := rightX + colW - autoToggleW
 	divider5Y := s.scale(616)
 
 	statusTop := s.scale(622)
@@ -496,9 +505,12 @@ func (s *settingsState) layout() settingsLayout {
 		dictMicRow:  settingsRECT{Left: pad, Top: dictMicRowTop, Right: w - pad, Bottom: dictMicRowTop + audioRowH},
 		subAudioRow: settingsRECT{Left: pad, Top: subAudioRowTop, Right: w - pad, Bottom: subAudioRowTop + audioRowH},
 		divider4Y:   divider4Y,
-		autoLbl:     settingsRECT{Left: pad, Top: autoTop, Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(20)},
-		autoDesc:    settingsRECT{Left: pad, Top: autoTop + s.scale(20), Right: w - pad - autoToggleW - s.scale(12), Bottom: autoTop + s.scale(38)},
-		autoToggle:  settingsRECT{Left: w - pad - autoToggleW, Top: autoToggleTop, Right: w - pad, Bottom: autoToggleTop + autoToggleH},
+		autoLbl:     settingsRECT{Left: leftX, Top: autoTop, Right: autoToggleX - toggleTextGap, Bottom: autoTop + s.scale(20)},
+		autoDesc:    settingsRECT{Left: leftX, Top: autoTop + s.scale(20), Right: autoToggleX - toggleTextGap, Bottom: autoTop + s.scale(38)},
+		autoToggle:  settingsRECT{Left: autoToggleX, Top: autoToggleTop, Right: autoToggleX + autoToggleW, Bottom: autoToggleTop + autoToggleH},
+		ballLbl:     settingsRECT{Left: rightX, Top: autoTop, Right: ballToggleX - toggleTextGap, Bottom: autoTop + s.scale(20)},
+		ballDesc:    settingsRECT{Left: rightX, Top: autoTop + s.scale(20), Right: ballToggleX - toggleTextGap, Bottom: autoTop + s.scale(38)},
+		ballToggle:  settingsRECT{Left: ballToggleX, Top: autoToggleTop, Right: ballToggleX + autoToggleW, Bottom: autoToggleTop + autoToggleH},
 		divider5Y:   divider5Y,
 		status:      settingsRECT{Left: pad, Top: statusTop, Right: w - pad, Bottom: statusTop + statusH},
 		doneBtn:     settingsRECT{Left: w - pad - doneW, Top: doneTop, Right: w - pad, Bottom: doneTop + doneH},
@@ -1125,12 +1137,17 @@ func (s *settingsState) paintContent(hdc uintptr, rc settingsRECT) {
 
 	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider4Y, Right: w - s.scale(24), Bottom: lay.divider4Y + divH}, s.brDivider)
 
-	// Autostart section
+	// Autostart / persistent floating ball section (two-column row)
 	settingsDrawText(hdc, s.fontBodyBold, textColor, "开机启动", lay.autoLbl,
 		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
 	settingsDrawText(hdc, s.fontSmall, mutedColor, "登录 Windows 时自动启动", lay.autoDesc,
 		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
 	s.drawToggle(hdc, lay.autoToggle, s.autoEnabled, settingsHitToggle)
+	settingsDrawText(hdc, s.fontBodyBold, textColor, "常驻悬浮球", lay.ballLbl,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	settingsDrawText(hdc, s.fontSmall, mutedColor, "桌面悬浮球，点按开始听写", lay.ballDesc,
+		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	s.drawToggle(hdc, lay.ballToggle, s.ballEnabled, settingsHitFloatingBall)
 
 	settingsFillRectBrush(hdc, settingsRECT{Left: lay.dictHotkeyBtn.Left, Top: lay.divider5Y, Right: w - s.scale(24), Bottom: lay.divider5Y + divH}, s.brDivider)
 
@@ -1201,6 +1218,8 @@ func (s *settingsState) hitTest(x, y int32) int {
 		return settingsHitResetPos
 	case settingsContains(lay.translateToggle, x, y):
 		return settingsHitTranslateToChinese
+	case settingsContains(lay.ballToggle, x, y):
+		return settingsHitFloatingBall
 	case settingsContains(lay.dictMicRow, x, y):
 		return settingsHitDictMicRow
 	case settingsContains(lay.subAudioRow, x, y):
@@ -1311,6 +1330,8 @@ func (s *settingsState) handleButton(id int) {
 		s.updateSubCfg(func(c *store.SubtitleConfig) { c.TranslateToChinese = on }, msg)
 	case settingsHitToggle:
 		s.toggleAutostart()
+	case settingsHitFloatingBall:
+		s.toggleFloatingBall()
 	case settingsHitDictMicRow:
 		s.openAudioPage(settingsPageDictMic)
 	case settingsHitSubAudioRow:
@@ -1355,6 +1376,34 @@ func settingsMessageBox(owner uintptr, text string, s *settingsState) {
 	if s != nil && activeSettings == s && s.hwnd != 0 {
 		procSettingsSetForegroundWindow.Call(s.hwnd)
 		procSettingsSetFocus.Call(s.hwnd)
+	}
+}
+
+func (s *settingsState) toggleFloatingBall() {
+	desired := !s.ballEnabled
+	if s.app != nil {
+		if err := s.app.SetFloatingBallEnabled(desired); err != nil {
+			log.Printf("[SETTINGS] save floating ball failed: %v", err)
+			s.setStatus("保存悬浮球设置失败", settingsStatusError)
+			return
+		}
+		s.ballCfg = s.app.floatingBallConfig()
+		s.ballEnabled = desired
+	} else {
+		cfg := s.ballCfg
+		cfg.Enabled = desired
+		if err := saveFloatingBallConfigFn(cfg); err != nil {
+			log.Printf("[SETTINGS] save floating ball failed: %v", err)
+			s.setStatus("保存悬浮球设置失败", settingsStatusError)
+			return
+		}
+		s.ballCfg = cfg
+		s.ballEnabled = desired
+	}
+	if desired {
+		s.setStatus("已开启常驻悬浮球", settingsStatusSuccess)
+	} else {
+		s.setStatus("已关闭常驻悬浮球", settingsStatusSuccess)
 	}
 }
 
@@ -1723,13 +1772,17 @@ func newSettingsState(a *App) *settingsState {
 		dpi = 96
 	}
 	subCfg := store.DefaultSubtitleConfig()
+	ballCfg := store.DefaultFloatingBallConfig()
 	if a != nil {
 		subCfg = a.subtitleConfig()
+		ballCfg = a.floatingBallConfig()
 	}
 	s := &settingsState{
 		app:             a,
 		dpi:             dpi,
 		subCfg:          subCfg,
+		ballCfg:         ballCfg,
+		ballEnabled:     ballCfg.Enabled,
 		page:            settingsPageMain,
 		statusLevel:     settingsStatusNeutral,
 		audioCurrentIdx: -1,

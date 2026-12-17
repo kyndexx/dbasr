@@ -140,6 +140,7 @@ func (a *App) handleOverlayUpdate() {
 		a.hideFinishButtonUI()
 		procShowWindow.Call(a.overHwnd, SW_HIDE)
 		a.resetOverlayRuntime()
+		a.syncFloatingBallUI()
 		return
 	}
 
@@ -199,6 +200,7 @@ func (a *App) handleOverlayUpdate() {
 	a.updateOverlayContent(st, !wasVisible)
 	a.renderOverlay()
 	a.syncFinishButtonWindow()
+	a.syncFloatingBallUI()
 }
 
 func (a *App) updateOverlayContent(st OverlayState, reset bool) {

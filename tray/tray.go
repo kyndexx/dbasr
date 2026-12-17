@@ -142,8 +142,10 @@ const (
 	WM_TRAY_UPDATE    = WM_USER + 105
 	WM_TOAST_UPDATE   = WM_USER + 106
 	WM_TOAST_DISMISS  = WM_USER + 107
+	WM_BALL_UPDATE    = WM_USER + 108
 
 	WM_ERASEBKGND     = 0x0014
+	WM_DISPLAYCHANGE  = 0x007E
 	WM_NCHITTEST      = 0x0084
 	WM_TIMER          = 0x0113
 	WM_DPICHANGED     = 0x02E0
@@ -370,7 +372,7 @@ type App struct {
 
 	audioLevel atomic.Uint64 // math.Float64bits(level)，供任意线程写入
 
-	onStart          func()
+	onStart          func(target uintptr)
 	onStop           func()
 	onTextUpdate     func(string)
 	onSubtitleToggle func()
@@ -391,6 +393,11 @@ type App struct {
 	toastMu    sync.Mutex
 	toastQ     toastQueue
 	toastReady bool
+
+	// 常驻悬浮球：ballCfg 由 mu 保护；ballHwnd/ball 运行时仅 UI 线程访问。
+	ballCfg  store.FloatingBallConfig
+	ballHwnd uintptr
+	ball     floatingBallRuntime
 
 	// 仅 UI 线程访问：字幕窗拖动与快捷键状态
 	dragActive               bool
@@ -468,9 +475,14 @@ var (
 )
 
 func NewApp() *App {
-	return &App{hotkeyID: hotkeyIDDictation, dpi: 96, subtitleCfg: store.DefaultSubtitleConfig()}
+	return &App{
+		hotkeyID:    hotkeyIDDictation,
+		dpi:         96,
+		subtitleCfg: store.DefaultSubtitleConfig(),
+		ballCfg:     store.DefaultFloatingBallConfig(),
+	}
 }
-func (a *App) OnStart(fn func()) {
+func (a *App) OnStart(fn func(target uintptr)) {
 	a.mu.Lock()
 	a.onStart = fn
 	a.mu.Unlock()
@@ -745,6 +757,13 @@ func (a *App) Run() error {
 	wc4.Cursor = 0
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc4)))
 
+	ballCls := utf16Ptr(floatingBallWindowClass)
+	wc5 := wc2
+	wc5.ClassName = ballCls
+	wc5.WndProc = syscall.NewCallback(a.floatingBallWndProc)
+	wc5.Cursor = 0
+	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc5)))
+
 	hwnd, _, _ := procCreateWindowExW.Call(0,
 		uintptr(unsafe.Pointer(clsName)), 0, 0,
 		0, 0, 0, 0, 0, 0, instance, 0)
@@ -753,13 +772,16 @@ func (a *App) Run() error {
 	}
 	a.hwnd = hwnd
 
-	// 读取字幕配置（仅内存；缺失/非法回退默认），预创建隐藏悬浮窗
+	// 读取字幕与悬浮球配置（仅内存；缺失/非法回退默认），预创建隐藏悬浮窗
 	a.loadSubtitleConfig()
+	a.loadFloatingBallConfig()
 
-	// 预创建隐藏悬浮窗、完成按钮与 Toast 窗口，首次热键零延迟显示
+	// 预创建隐藏悬浮窗、完成按钮、Toast 与悬浮球窗口，首次热键零延迟显示
 	a.ensureOverlayWindow()
 	a.ensureOverlayFinishButtonWindow()
 	a.ensureToastWindow()
+	a.ensureFloatingBallWindow()
+	a.syncFloatingBallUI()
 
 	LoadHotkeyConfig()
 	a.registerHotkeyWithFallback(hwnd)
@@ -844,9 +866,40 @@ func (a *App) afterStopRequested(onStop func(), postOverlay bool) {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
 	a.updateTrayIcon()
+	a.syncFloatingBallUI()
 	if onStop != nil {
 		go onStop()
 	}
+}
+
+// startDictationUI 是热键/托盘/悬浮球共用的启动入口（UI 线程调用）。
+// 在启动任何 goroutine 之前同步抓取当前前台窗口作为输入目标，确保不抢焦点时投递回原窗口。
+// checkSubtitle 为 true 时在字幕占用期间直接拒绝启动（悬浮球点击语义）。
+func (a *App) startDictationUI(checkSubtitle bool) bool {
+	a.mu.Lock()
+	if a.recording {
+		a.mu.Unlock()
+		return false
+	}
+	if checkSubtitle && floatingBallSubtitleBlocked(floatingBallSnapshot{
+		OverlayVisible:  a.overlay.Visible,
+		OverlaySubtitle: a.overlay.Subtitle,
+		SubtitleActive:  a.subtitleActive,
+	}) {
+		a.mu.Unlock()
+		return false
+	}
+	target := GetForegroundWindow()
+	a.recording = true
+	onStart := a.onStart
+	a.mu.Unlock()
+
+	a.updateTrayIcon()
+	a.syncFloatingBallUI()
+	if onStart != nil {
+		go onStart(target)
+	}
+	return true
 }
 
 func (a *App) handleToggle() {
@@ -857,14 +910,8 @@ func (a *App) handleToggle() {
 		a.afterStopRequested(onStop, postOverlay)
 		return
 	}
-	a.recording = true
-	onStart := a.onStart
 	a.mu.Unlock()
-
-	a.updateTrayIcon()
-	if onStart != nil {
-		go onStart()
-	}
+	a.startDictationUI(false)
 }
 
 // finishFromButton 是听写悬浮窗“完成”按钮的 stop-only 入口，仅 UI 线程调用。
@@ -897,8 +944,12 @@ func (a *App) wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 	case WM_TOAST_DISMISS:
 		a.handleToastDismiss(uint64(wParam))
 		return 0
+	case WM_BALL_UPDATE:
+		a.syncFloatingBallUI()
+		return 0
 	case WM_TRAY_UPDATE:
 		a.updateTrayIcon()
+		a.syncFloatingBallUI()
 		return 0
 	case WM_TRAYICON:
 		switch uint32(lParam) {
@@ -911,6 +962,7 @@ func (a *App) wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr 
 	case WM_DESTROY:
 		a.removeTrayIcon()
 		a.cleanupToast()
+		a.cleanupFloatingBallUI()
 		a.cleanupUI()
 		procPostQuitMessage.Call(0)
 		return 0
@@ -1156,6 +1208,7 @@ func (a *App) ShowOverlayAt(status, text string, level OverlayLevel, anchor uint
 	if post {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+	a.postFloatingBallSync()
 	// 听写悬浮窗出现时让位关闭任何 Toast（启动或上一次剪贴板提示）。
 	a.postToastDismiss()
 }
@@ -1172,6 +1225,7 @@ func (a *App) UpdateOverlay(status, text string, level OverlayLevel) {
 	if post {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+	a.postFloatingBallSync()
 }
 
 // SetOverlayFinishable 控制听写录制中是否显示可点击的“完成”按钮。
@@ -1191,6 +1245,7 @@ func (a *App) SetOverlayFinishable(on bool) {
 	if post {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+	a.postFloatingBallSync()
 }
 
 func (a *App) ShowOverlay(text string) {
@@ -1217,6 +1272,7 @@ func (a *App) SetOverlayStatus(status string, level OverlayLevel) {
 	if post {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+	a.postFloatingBallSync()
 }
 
 // SetOverlayAudioLevel 由音频线程持续写入当前 RMS 电平（0..1），
@@ -1255,6 +1311,7 @@ func (a *App) HideOverlay() {
 	if post {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+	a.postFloatingBallSync()
 }
 
 func (a *App) ResetRecording() {
@@ -1270,6 +1327,7 @@ func (a *App) ResetRecording() {
 	if postOverlay {
 		procPostMessageW.Call(a.hwnd, WM_UPDATE_OVERLAY, 0, 0)
 	}
+	a.postFloatingBallSync()
 	if was && a.hwnd != 0 {
 		procPostMessageW.Call(a.hwnd, WM_TRAY_UPDATE, 0, 0)
 	}

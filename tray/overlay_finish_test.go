@@ -219,7 +219,7 @@ func TestFinishFromButtonStopOnlyAndGuards(t *testing.T) {
 	a := NewApp()
 	started := make(chan struct{}, 8)
 	stopped := make(chan struct{}, 8)
-	a.OnStart(func() { started <- struct{}{} })
+	a.OnStart(func(uintptr) { started <- struct{}{} })
 	a.OnStop(func() { stopped <- struct{}{} })
 
 	// 未在录音：即使可完成标记为 true 也不能触发停止。
@@ -292,7 +292,7 @@ func TestHandleToggleStopClearsFinishable(t *testing.T) {
 	a := NewApp()
 	started := make(chan struct{}, 8)
 	stopped := make(chan struct{}, 8)
-	a.OnStart(func() { started <- struct{}{} })
+	a.OnStart(func(uintptr) { started <- struct{}{} })
 	a.OnStop(func() { stopped <- struct{}{} })
 
 	// 启动阶段（Finishable=false）热键取消仍走 onStop。

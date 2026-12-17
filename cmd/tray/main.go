@@ -330,14 +330,13 @@ func (eng *Engine) prewarm() {
 	}()
 }
 
-func (eng *Engine) onStart() {
+func (eng *Engine) onStart(target uintptr) {
 	eng.mu.Lock()
 	if eng.state != stateIdle || eng.subtitle.isBusy() {
 		eng.mu.Unlock()
 		eng.app.ResetRecording()
 		return
 	}
-	target := tray.GetForegroundWindow()
 	ctx, cancel := context.WithCancel(context.Background())
 	captureCtx, captureCancel := context.WithCancel(context.Background())
 	s := &session{
