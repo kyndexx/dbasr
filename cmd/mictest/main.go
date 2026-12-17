@@ -1,3 +1,5 @@
+//go:build windows
+
 package main
 
 import (
@@ -11,7 +13,8 @@ import (
 
 	"online_asr_go/asr"
 	"online_asr_go/device"
-	"online_asr_go/mic"
+	"online_asr_go/internal/platform/windows/mic"
+	"online_asr_go/internal/platform/windows/opus"
 	"online_asr_go/sami"
 )
 
@@ -70,7 +73,7 @@ func main() {
 
 	log.Printf("[MIC] Capturing for %d seconds... Speak now!", duration)
 
-	opusEncoder, err := asr.NewOpusEncoder(sampleRate, channels, frameDuration)
+	opusEncoder, err := opus.NewOpusEncoder(sampleRate, channels, frameDuration)
 	if err != nil {
 		log.Fatalf("opus encoder: %v", err)
 	}

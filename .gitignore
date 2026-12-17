@@ -2,9 +2,10 @@
 *.exe
 !doubaoime.exe
 
-# Runtime dependencies - opus.dll is embedded via //go:embed in opusenc/dll.go
+# Runtime dependencies - opus.dll is embedded via //go:embed in
+# internal/platform/windows/opusenc/dll.go
 *.dll
-!opusenc/opus.dll
+!internal/platform/windows/opusenc/opus.dll
 
 # System files
 *.log

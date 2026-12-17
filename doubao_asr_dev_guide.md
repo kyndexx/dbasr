@@ -4,6 +4,8 @@
 
 无需安装豆包输入法，即可在 Windows 上通过全局热键使用语音转文字功能，实时将识别结果输入到当前焦点窗口。
 
+> **Note:** This historical development guide predates the Windows/Android platform refactor. Directory names, file paths, and API references below describe the older pre-refactor layout. Current repository structure, dependency rules, build tags, and verification commands are documented in `README.md` and `ARCHITECTURE.md`.
+
 ---
 
 ## 快速开始

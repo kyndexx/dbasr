@@ -2,30 +2,40 @@
 
 ## Project Structure & Module Organization
 
-This project is a Go 1.24 module (`online_asr_go`) with no external build dependencies (CGO_ENABLED=0). The intended package layout is:
+This project is a Go 1.24 module (`online_asr_go`) with no external build dependencies (CGO_ENABLED=0). It is organized into portable shared packages and Windows-only platform packages to support future **Windows + Android** dual-platform development:
 
 ```
 ./
-├── asr/                  # WebSocket ASR client + Opus encoding adapter
-├── cmd/tray/             # Main entry point (dictation + live subtitle modes)
-│   ├── main.go           # Dictation state machine / retry / preconnect
-│   └── subtitle.go       # Live subtitle loop, rotation, reconnect, bounded tail
-├── device/               # Device registration and token retrieval
-├── mic/                  # Win32 waveIn mic + WASAPI system/process loopback capture, device/session enumeration
-├── opusenc/              # Opus encoding via in-memory PE loader
-│   ├── pe.go             # Reflective PE loader for embedded opus.dll
-│   └── opus.dll          # Embedded via //go:embed, never extracted to disk
-├── sami/                 # SAMI wire-protocol encode/decode
-├── store/                # Registry storage: credentials/hotkey/autostart/audio/subtitle config
-├── translate/            # Doubao IME official text translation client (optional subtitle zh translation)
-├── tray/                 # Windows UI (translucent overlay, subtitle, waveform, settings, mic/subtitle-audio pickers, icons, clipboard)
+├── asr/                  # Portable WebSocket ASR client + config (no Opus/Windows dependency)
+├── sami/                 # Portable SAMI wire-protocol encode/decode
+├── translate/            # Portable Doubao IME official text translation client (optional subtitle zh translation)
+├── device/               # Portable device registration and token retrieval
+├── internal/
+│   ├── core/             # Portable pure-Go core (no Windows/CGO imports)
+│   │   ├── audio/        # WAVE format parsing, downmix, resampling, PCM frame encoding, FrameEncoder interface
+│   │   ├── config/       # Subtitle/FloatingBall/SubtitleAudio config models, defaults, normalization, parsing
+│   │   ├── subtitle/     # Sentence split/format, merge/provisional tails, translation scheduler/cache, soft wrap, rotation/silence policies
+│   │   └── delivery/     # Dictation delivery decisions + Ops/Plan (input/clipboard/toast fallback)
+│   └── platform/
+│       └── windows/      # Windows-only packages, all files //go:build windows
+│           ├── mic/      # Win32 waveIn mic + WASAPI system/process loopback capture, device/session enumeration
+│           ├── opusenc/  # Low-level Opus encoding via in-memory PE loader (pe.go, dll.go, opus.dll)
+│           ├── opus/     # OpusEncoder adapter implementing core/audio.FrameEncoder
+│           ├── store/    # Registry persistence: credentials/hotkey/autostart/audio/subtitle/floating-ball config
+│           └── tray/     # Windows UI (translucent overlay, subtitle, waveform, floating ball, toast, settings, pickers, icons, clipboard)
+├── cmd/
+│   ├── tray/             # Windows GUI entrypoint (dictation + live subtitle modes), //go:build windows
+│   │   ├── main.go       # Dictation state machine / retry / preconnect / delivery adapter
+│   │   ├── subtitle.go   # Live subtitle loop, rotation, reconnect, bounded tail orchestration
+│   │   └── rsrc.syso     # Exe icon/version/manifest resources
+│   └── ...               # Dev tools under cmd/ (see below)
+├── ARCHITECTURE.md       # Layering, dependency rules, Android migration plan
 ├── go.mod / go.sum
 ├── build.bat             # Windows build script (single GUI exe)
-├── cmd/tray/rsrc.syso    # Exe icon/version/manifest resources
 └── doubaoime.exe         # Prebuilt binary (tracked in git)
 ```
 
-Auxiliary development commands live under `cmd/` (`asr_client`, `decode_frames`, `mictest`, `pcm_test`, `register`, `transcribe`).
+Auxiliary development commands live under `cmd/` (`asr_client`, `decode_frames`, `mictest`, `pcm_test`, `register`, `transcribe`). `mictest` and `transcribe` are Windows-tagged because they use Windows capture/embedded Opus; the others are portable.
 
 ## Build, Test, and Development Commands
 
@@ -40,27 +50,32 @@ go build -trimpath -ldflags "-H=windowsgui -s -w" -o doubaoime.exe ./cmd/tray/..
 # Test & vet
 go test ./...
 go vet ./...
+
+# Portable core/protocol cross-compile check (Linux; must stay clean)
+$env:GOOS = "linux"; go build ./asr ./sami ./translate ./device ./internal/core/...; Remove-Item Env:GOOS
 ```
 
-All commands assume you are working from the repository root.
+All commands assume you are working from the repository root. Windows-only packages under `internal/platform/windows/`, `cmd/tray`, `cmd/mictest`, and `cmd/transcribe` carry `//go:build windows`; portable packages (`asr`, `sami`, `translate`, `device`, `internal/core/...`) must build on Linux/Android without Windows APIs or CGO.
 
 ## Coding Style & Naming Conventions
 
-- Use `go fmt` (tab indentation, 8-character tabs) before committing. Run `gofmt -l *.go` to list files needing reformatting.
+- Use `go fmt` (tab indentation, 8-character tabs) before committing. Run `gofmt -l .` to list files needing reformatting.
 - Follow standard Go naming: `camelCase` for unexported, `PascalCase` for exported identifiers.
-- Package names are short, single-word, and lowercase (e.g. `sami`, `opusenc`, `tray`).
+- Package names are short, single-word, and lowercase (e.g. `audio`, `config`, `subtitle`, `delivery`, `sami`, `tray`).
 - Error handling: return errors early with `fmt.Errorf("context: %w", err)`. Avoid `log.Fatal` outside `main()`.
-- Avoid CGO. Use `syscall.NewLazyDLL` for native library calls (Windows DLLs).
+- Avoid CGO. Use `syscall.NewLazyDLL` for native library calls (Windows DLLs), only in `internal/platform/windows/*` or Windows-tagged entrypoints.
+- Keep dependency direction strict: `internal/core/*` and top-level protocol packages must stay portable (no Windows/DLL/syscall-specific imports, no `internal/platform/*` imports). Platform packages may import core/protocol packages. Put Windows-only code under `internal/platform/windows/` and add `//go:build windows` to every file there (including tests).
 - The `_bash.ps1` wrapper at the project root routes shell commands through Git Bash for consistent Unix-style syntax (`ls`, `grep`, `cat`).
 
 ## Testing Guidelines
 
-Tests exist for `asr`, `device`, `mic`, `opusenc`, `sami`, `store`, and `cmd/tray`. When adding tests:
+Tests exist for `asr`, `device`, `sami`, `translate`, `internal/core/{audio,config,subtitle,delivery}`, `internal/platform/windows/{mic,opusenc,opus,store,tray}`, and `cmd/tray`. When adding tests:
 
 - Place them alongside the source file they test (`foo_test.go` next to `foo.go`).
 - Use Go's built-in `testing` package and the table-driven test pattern.
-- Registry tests must use temporary subkeys/variables and clean up; never touch real user config.
-- Run with `go test ./...`.
+- Keep pure domain tests in `internal/core/*` free of Windows dependencies; keep Windows/registry/UI tests in the corresponding platform package (all files tagged `//go:build windows`).
+- Registry tests in `internal/platform/windows/store` must use temporary subkeys/variables and clean up; never touch real user config.
+- Run with `go test ./...`, plus the portable `GOOS=linux go build ./asr ./sami ./translate ./device ./internal/core/...` check when sharing code.
 
 ## Multi-Agent Workflow & Review Rules
 
@@ -69,7 +84,7 @@ This repository is developed by an orchestrating agent that splits work across p
 1. **Research first when behavior is unknown.** For upstream protocol/interface questions, use a read-only research subagent (outside-repo probes allowed) before writing implementation code. Record confirmed facts vs. speculation.
 2. **Disjoint file ownership per subagent.** Define exact file/directory boundaries in each brief so parallel agents never edit the same file. Shared interfaces/APIs must be specified in the brief (function names, signatures, defaults) so agents can code against the contract; transient compile failures before all pieces land are acceptable and resolved by the orchestrator.
 3. **Implement + self-test in each subagent.** Subagents must run focused `go build`/`go test`, avoid touching unrelated packages, and leave no temporary files inside the repository.
-4. **Orchestrator reviews and integrates.** The orchestrator inspects diffs, verifies API wiring between agents, runs `gofmt -w .`, `go build ./...`, `go test ./...`, rebuilds the single GUI `doubaoime.exe`, and commits/pushes with a concise conventional message.
+4. **Orchestrator reviews and integrates.** The orchestrator inspects diffs, verifies API wiring between agents, runs `gofmt -w .`, `go build ./...`, `go test ./...`, the portable Linux cross-compile check, rebuilds the single GUI `doubaoime.exe`, and commits/pushes with a concise conventional message.
 5. **Real end-to-end verification, not just compile.** Run the built exe from a fresh directory with only the exe, test hotkeys/subtitle/mic/registry behavior, capture overlay screenshots when UI changes, and confirm zero runtime files are generated. Use `DOUBAOIME_DEBUG=1` (log at `%TEMP%\doubaoime-debug.log`) for diagnostics.
 6. **Clean up every temporary artifact.** All test harnesses, WAVs, screenshots, unpacked files, downloaded APKs and scripts live outside the repo (e.g. `%TEMP%\opencode\...`) and must be deleted before finishing. Remove repo leftovers such as `*.log`, `reg.json`, `config.json`, `_tmp_*.wav`, `doubaoime.exe~`; restore or delete temporary registry test values/keys (`HKCU\Software\DoubaoIME`, Run key test values). Leave `git status` clean except intended changes.
 7. **Runtime zero-file contract.** The app must remain a single self-contained exe: no `config.json`/`reg.json`/log/`opus.dll` generated at runtime; credentials and settings live in `HKCU\Software\DoubaoIME`; embedded `opus.dll` is loaded from memory; logging is discarded unless `DOUBAOIME_DEBUG=1` (then only `%TEMP%\doubaoime-debug.log`).

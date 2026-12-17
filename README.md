@@ -24,6 +24,14 @@ go build -trimpath -ldflags "-H=windowsgui -s -w" -o doubaoime.exe ./cmd/tray/..
 
 > 纯 Go 构建，无需 CGO / MinGW / opus 头文件等任何第三方工具。
 
+跨平台分层校验（Linux 交叉编译验证可移植包）：
+
+```bash
+GOOS=linux go build ./asr ./sami ./translate ./device ./internal/core/...
+```
+
+详见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
 ### 运行
 
 ```powershell
@@ -75,61 +83,47 @@ reg add "HKCU\Software\DoubaoIME" /v Hotkey /d "Ctrl+Shift+Z" /f
 
 ```
 online_asr_go/
-├── asr/                   # ASR 客户端
-│   ├── client.go          # WebSocket + SAMI 协议
-│   ├── config.go          # 连接参数、Session 配置
-│   └── opus.go            # Opus 编码适配
+├── asr/                   # 可移植：WebSocket + SAMI ASR 客户端/连接配置（无编码器/Windows 依赖）
+├── sami/                  # 可移植：SAMI 协议编解码
+├── translate/             # 可移植：官方翻译接口客户端（批量/超时/限流退避/空译文重试）
+├── device/                # 可移植：设备注册 + Token 获取
+├── internal/
+│   ├── core/              # 可移植核心（纯 Go，无 Windows/CGO）
+│   │   ├── audio/         # 混音格式解析/下混/重采样/PCM 帧编码 + FrameEncoder 接口
+│   │   ├── config/        # 字幕/悬浮球/字幕音频源配置模型、默认值、归一化与解析
+│   │   ├── subtitle/      # 字幕分句/分行/重叠合并/临时尾部/翻译调度缓存/软换行/轮换与静音策略
+│   │   └── delivery/      # 听写结果投递决策与副作用编排（输入/剪贴板/Toast 回退）
+│   └── platform/
+│       └── windows/       # Windows 平台实现（//go:build windows）
+│           ├── mic/       # Win32 waveIn 麦克风 + WASAPI 系统/指定进程回环采集、设备/会话枚举
+│           ├── opusenc/   # 内嵌 opus.dll 的纯内存 PE 加载 + 低层 Opus 编码
+│           ├── opus/      # 基于 opusenc 的 PCM→Opus 帧编码适配
+│           ├── store/     # 注册表持久化：凭证/热键/开机启动/音频/字幕/悬浮球配置
+│           └── tray/      # Win32 UI：悬浮窗、字幕、悬浮球、Toast、设置、托盘、剪贴板输入
 ├── cmd/
-│   └── tray/
-│       ├── main.go        # 主入口：听写模式状态机
-│       └── subtitle.go    # 实时字幕模式：分段轮换、无限重连、尾窗显示
-├── device/
-│   └── register.go        # 设备注册 + Token 获取
-├── mic/
-│   ├── capture.go         # Win32 waveIn 麦克风采集 + 指定设备采集
-│   ├── system.go          # WASAPI Loopback 系统声音回环采集
-│   ├── proc_loopback.go   # 指定进程树回环采集（ActivateAudioInterfaceAsync）
-│   ├── proc_sessions.go   # 音频会话程序枚举/根进程解析/退出监控
-│   ├── resample.go        # 混音格式解析/下混/重采样
-│   └── devices.go         # 输入设备枚举/选择/默认设备检测
-├── opusenc/
-│   ├── encoder.go         # Opus 编码接口
-│   ├── pe.go              # 内嵌 DLL 的纯内存 PE 加载器
-│   ├── dll.go             # opus.dll //go:embed 嵌入数据
-│   └── opus.dll           # 构建时内嵌，运行时不落盘
-├── sami/
-│   └── frame.go           # SAMI 协议编解码
-├── store/
-│   ├── store.go           # 注册表凭证/热键存储 + 旧文件只读迁移
-│   ├── autostart.go       # 开机启动注册表读写
-│   ├── audio.go           # 麦克风设备 ID / 字幕音频源（系统/麦克风/指定程序）存储
-│   ├── floating_ball.go   # 常驻悬浮球开关与位置存储
-│   └── subtitle.go        # 实时字幕配置存储
-├── translate/
-│   └── client.go          # 官方翻译接口客户端（批量/超时/限流退避/空译文重试）
-├── tray/
-│   ├── tray.go            # 主消息循环 + 托盘 + 热键 + 剪贴板输入
-│   ├── overlay.go         # 半透明悬浮窗运行时/动画/滚动/字幕样式
-│   ├── overlay_render.go  # 逐像素预乘 alpha 磨砂玻璃渲染 + GDI+ 文字
-│   ├── overlay_finish.go  # 听写“完成”独立可点击按钮小窗
-│   ├── floating_ball.go   # 常驻桌面悬浮球运行时/拖动/状态/配置
-│   ├── floating_ball_render.go # 悬浮球圆形布局/麦克风/波形绘制
-│   ├── toast.go           # 启动/剪贴板回退独立通知小窗运行时
-│   ├── toast_render.go    # Toast 布局与磨砂玻璃合成
-│   ├── subtitle.go        # 字幕模式 UI API/隐藏/清除/热键
-│   ├── settings.go        # 设置窗口（听写/字幕热键、字幕样式、开机启动）+ 状态窗口
-│   ├── mic.go             # 听写麦克风选择窗口
-│   ├── subtitle_audio.go  # 字幕输入源选择窗口（系统声音/麦克风）
-│   ├── icons.go           # 内嵌 ICO 解析与托盘图标
-│   └── tray_*.ico         # 空闲/录音多尺寸图标
-├── cmd/tray/rsrc.syso     # exe 图标/版本信息/清单资源
-├── go.mod
-└── build.bat
+│   ├── tray/              # Windows GUI 入口：听写状态机、字幕循环/轮换/重连（//go:build windows）
+│   │   ├── main.go
+│   │   ├── subtitle.go
+│   │   └── rsrc.syso      # exe 图标/版本信息/清单资源
+│   └── ...                # 辅助开发命令（asr_client/decode_frames/pcm_test/register 可移植；mictest/transcribe 为 Windows）
+├── ARCHITECTURE.md        # 分层架构、依赖规则与 Android 迁移路线
+├── go.mod / go.sum
+├── build.bat              # Windows 构建脚本（单 GUI exe）
+└── doubaoime.exe          # 预构建二进制（git 跟踪）
 ```
 
 ---
 
 ## 架构说明
+
+### 分层与跨平台边界
+
+代码按“共享可移植核心 + 平台实现 + 入口”分层，便于后续复用同一套 ASR/字幕/投递逻辑开发 Android 版本：
+
+- 可移植协议包：`asr`、`sami`、`translate`、`device`（无 Windows/CGO 依赖）。
+- 可移植核心：`internal/core/audio`、`config`、`subtitle`、`delivery`（纯 Go，可 `GOOS=linux` 构建/测试）。
+- Windows 平台：`internal/platform/windows/{mic,opusenc,opus,store,tray}` 与 `cmd/tray`，全部带 `//go:build windows` 标签；注册表键名与旧版迁移行为保持不变，`opus.dll` 仍内嵌并从内存加载。
+- 详细依赖规则、构建标签与 Android 迁移步骤见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ### 协议
 

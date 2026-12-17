@@ -1,3 +1,5 @@
+//go:build windows
+
 package main
 
 import (
@@ -11,6 +13,7 @@ import (
 
 	"online_asr_go/asr"
 	"online_asr_go/device"
+	"online_asr_go/internal/platform/windows/opus"
 	"online_asr_go/sami"
 )
 
@@ -66,8 +69,8 @@ func main() {
 		log.Fatalf("StartSession: %v", err)
 	}
 
-	// CGO Opus encoder with SAPE encapsulation (matching APK behavior)
-	opusEnc, err := asr.NewOpusEncoder(16000, 1, 20)
+	// Opus encoder (embedded opus.dll loaded from memory) with SAPE encapsulation (matching APK behavior)
+	opusEnc, err := opus.NewOpusEncoder(16000, 1, 20)
 	if err != nil {
 		log.Fatalf("Opus encoder: %v", err)
 	}

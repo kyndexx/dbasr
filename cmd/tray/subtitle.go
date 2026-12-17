@@ -1,3 +1,5 @@
+//go:build windows
+
 package main
 
 import (
@@ -9,14 +11,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"online_asr_go/asr"
-	"online_asr_go/mic"
+	"online_asr_go/internal/core/audio"
+	"online_asr_go/internal/core/config"
+	"online_asr_go/internal/core/subtitle"
+	"online_asr_go/internal/platform/windows/mic"
+	"online_asr_go/internal/platform/windows/opus"
+	"online_asr_go/internal/platform/windows/store"
+	"online_asr_go/internal/platform/windows/tray"
 	"online_asr_go/sami"
-	"online_asr_go/store"
-	"online_asr_go/tray"
+	"online_asr_go/translate"
 )
 
 const (
@@ -42,769 +48,12 @@ const (
 	subtitleFinishTimeout       = 3000 * time.Millisecond
 	subtitleSendStallTimeout    = 6 * time.Second
 	subtitleStableConnDuration  = 5 * time.Second
-
-	// 长连续句（无句末停顿/长时间只有流式临时尾部）主动切块阈值：
-	// 距上个优化/提交达到 soft 且出现短停顿（或纯静音 flush）即可切；
-	// 达到 hard 则不再等待停顿强制切，保证 60s+ 连续语音也能渐进翻译。
-	subtitleStreamChunkSoftDuration = 5 * time.Second
-	subtitleStreamChunkHardDuration = 8 * time.Second
-	subtitleStreamChunkSoftRunes    = 80
-	subtitleStreamChunkHardRunes    = 180
-	subtitleStreamChunkPauseHold    = 250 * time.Millisecond
-
-	// 显示层软换行上限（仅影响悬浮窗/复制排版，不改变源文本与翻译输入）。
-	subtitleDisplayWrapLatinRunes = 72
-	subtitleDisplayWrapCJKRunes   = 36
 )
 
-// subtitleRetryBackoff 返回字幕模式第 attempt 次重连前的等待时间：
-// 200ms -> 500ms -> 1s -> 2s -> 3s 封顶，无限重试。
-func subtitleRetryBackoff(attempt int) time.Duration {
-	switch {
-	case attempt <= 1:
-		return 200 * time.Millisecond
-	case attempt == 2:
-		return 500 * time.Millisecond
-	case attempt == 3:
-		return time.Second
-	case attempt == 4:
-		return 2 * time.Second
-	default:
-		return 3 * time.Second
-	}
-}
-
-// tailWindow 返回 text 末尾最多 maxRunes 个 Unicode 字符。
-// 从末尾反向解码，长文本下也只处理尾部窗口大小。
-func tailWindow(text string, maxRunes int) string {
-	if text == "" || maxRunes <= 0 {
-		return ""
-	}
-	if len(text) <= maxRunes {
-		// 字节数不大于 maxRunes 时，字符数必然也不超过 maxRunes。
-		return text
-	}
-	count := 0
-	i := len(text)
-	for i > 0 && count < maxRunes {
-		_, size := utf8.DecodeLastRuneInString(text[:i])
-		if size <= 0 {
-			size = 1
-		}
-		i -= size
-		count++
-	}
-	return text[i:]
-}
-
-const maxMergeOverlapRunes = 512
-
-// suffixRunes 返回 s 末尾最多 max 个 Unicode 字符，从末尾反向扫描。
-func suffixRunes(s string, max int) []rune {
-	if max <= 0 || s == "" {
-		return nil
-	}
-	end := len(s)
-	rev := make([]rune, 0, max)
-	for len(rev) < max && end > 0 {
-		r, size := utf8.DecodeLastRuneInString(s[:end])
-		if size <= 0 {
-			size = 1
-		}
-		end -= size
-		rev = append(rev, r)
-	}
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	return rev
-}
-
-// overlapSuffixPrefix 返回 prev 后缀与 next 前缀的最大重叠 rune 数，
-// 以及 next 跳过该重叠部分后的字节偏移。
-func overlapSuffixPrefix(prev, next string) (n int, nextByte int) {
-	if prev == "" || next == "" {
-		return 0, 0
-	}
-	pr := suffixRunes(prev, maxMergeOverlapRunes)
-	if len(pr) == 0 {
-		return 0, 0
-	}
-	nr := make([]rune, 0, len(pr))
-	offsets := make([]int, 1, len(pr)+1) // offsets[n] 是跳过 n 个 rune 后的字节偏移
-	for i := 0; i < len(next) && len(nr) < len(pr); {
-		r, size := utf8.DecodeRuneInString(next[i:])
-		if size <= 0 {
-			size = 1
-		}
-		nr = append(nr, r)
-		i += size
-		offsets = append(offsets, i)
-	}
-	maxOverlap := len(pr)
-	if len(nr) < maxOverlap {
-		maxOverlap = len(nr)
-	}
-	for n := maxOverlap; n >= 1; n-- {
-		match := true
-		start := len(pr) - n
-		for i := 0; i < n; i++ {
-			if pr[start+i] != nr[i] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return n, offsets[n]
-		}
-	}
-	return 0, 0
-}
-
-func subtitleIsTrimPunct(r rune) bool {
-	return unicode.IsSpace(r) || unicode.IsPunct(r)
-}
-
-type subtitleNormalizedText struct {
-	runes  []rune
-	starts []int // 字节起始偏移（相对原字符串）
-	ends   []int // 字节结束偏移（相对原字符串）
-}
-
-func subtitleNormalizeText(s string) subtitleNormalizedText {
-	var out subtitleNormalizedText
-	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if size <= 0 {
-			size = 1
-		}
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			out.runes = append(out.runes, unicode.ToLower(r))
-			out.starts = append(out.starts, i)
-			out.ends = append(out.ends, i+size)
-		}
-		i += size
-	}
-	return out
-}
-
-func subtitleNormLCP(a, b []rune) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	i := 0
-	for i < n && a[i] == b[i] {
-		i++
-	}
-	return i
-}
-
-func trimSubtitleLeadingPunct(s string) string {
-	return strings.TrimLeftFunc(s, subtitleIsTrimPunct)
-}
-
-func subtitleEndsSentencePunct(s string) bool {
-	s = strings.TrimRightFunc(s, unicode.IsSpace)
-	if s == "" {
-		return false
-	}
-	r, _ := utf8.DecodeLastRuneInString(s)
-	switch r {
-	case '.', '!', '?', '。', '！', '？', '…':
-		return true
-	}
-	return false
-}
-
-// stripNormalizedPrefix 去掉 streaming 开头与 target 相同的归一化前缀，
-// 返回剩余原始尾部（去除前导空白/标点）。若 streaming 是明显更短的
-// 回放前缀（>=4 个归一化字符），视为仍在稳定文本覆盖范围内返回空尾。
-func stripNormalizedPrefix(streaming, target string) (tail string, ok bool) {
-	streamNorm := subtitleNormalizeText(streaming)
-	targetNorm := subtitleNormalizeText(target)
-	lcp := subtitleNormLCP(streamNorm.runes, targetNorm.runes)
-	if lcp == len(targetNorm.runes) {
-		if len(targetNorm.runes) == 0 {
-			return trimSubtitleLeadingPunct(streaming), true
-		}
-		remainder := streaming[streamNorm.ends[len(targetNorm.runes)-1]:]
-		return trimSubtitleLeadingPunct(remainder), true
-	}
-	if lcp == len(streamNorm.runes) && len(streamNorm.runes) < len(targetNorm.runes) && len(streamNorm.runes) >= 4 {
-		// 很短且以句末标点结尾的流式尾部（如 "Every." / "The." / "A."）即使
-		// 恰好是稳定文本的归一化前缀，也应作为新尾部显示而不是吞掉。
-		if len(streamNorm.runes) <= 5 && subtitleEndsSentencePunct(streaming) {
-			return "", false
-		}
-		return "", true
-	}
-	return "", false
-}
-
-// stripNormalizedSuffixPrefixOverlap 寻找 stable 归一化后缀与 streaming
-// 归一化前缀的最大重叠（n >= 2，后缀最多回看 maxMergeOverlapRunes）。
-func stripNormalizedSuffixPrefixOverlap(streaming, stable string) (tail string, ok bool) {
-	streamNorm := subtitleNormalizeText(streaming)
-	stableNorm := subtitleNormalizeText(stable)
-	if len(streamNorm.runes) == 0 || len(stableNorm.runes) == 0 {
-		return "", false
-	}
-	start := len(stableNorm.runes) - maxMergeOverlapRunes
-	if start < 0 {
-		start = 0
-	}
-	maxN := len(streamNorm.runes)
-	if avail := len(stableNorm.runes) - start; avail < maxN {
-		maxN = avail
-	}
-	for n := maxN; n >= 2; n-- {
-		stableSuffix := stableNorm.runes[len(stableNorm.runes)-n:]
-		match := true
-		for i := 0; i < n; i++ {
-			if stableSuffix[i] != streamNorm.runes[i] {
-				match = false
-				break
-			}
-		}
-		if !match {
-			continue
-		}
-		if n == len(streamNorm.runes) {
-			return "", true
-		}
-		remainder := streaming[streamNorm.ends[n-1]:]
-		return trimSubtitleLeadingPunct(remainder), true
-	}
-	return "", false
-}
-
-// stripReplayOverlap 识别新会话流式文本对 committed 末尾的回放/识别波动。
-func stripReplayOverlap(streaming, committed string) (tail string, ok bool) {
-	streamNorm := subtitleNormalizeText(streaming)
-	if len(streamNorm.runes) < 2 {
-		return "", false
-	}
-	committedNorm := subtitleNormalizeText(committed)
-	if len(committedNorm.runes) == 0 {
-		return "", false
-	}
-	start := len(committedNorm.runes) - maxMergeOverlapRunes
-	if start < 0 {
-		start = 0
-	}
-	bestL := 0
-	bestO := -1
-	for o := start; o < len(committedNorm.runes); o++ {
-		l := subtitleNormLCP(committedNorm.runes[o:], streamNorm.runes)
-		if l > bestL || (l == bestL && o > bestO) {
-			bestL = l
-			bestO = o
-		}
-	}
-	if bestO < 0 || bestL <= 0 {
-		return "", false
-	}
-	avail := len(committedNorm.runes) - bestO
-	minLen := len(streamNorm.runes)
-	if avail < minLen {
-		minLen = avail
-	}
-	if bestL >= 2 && bestL == minLen {
-		if len(streamNorm.runes) <= avail {
-			return "", true
-		}
-		remainder := streaming[streamNorm.ends[avail-1]:]
-		return trimSubtitleLeadingPunct(remainder), true
-	}
-	if bestL >= 4 && float64(bestL) >= 0.6*float64(minLen) {
-		if len(streamNorm.runes) <= avail {
-			return "", true
-		}
-		remainder := streaming[streamNorm.ends[bestL-1]:]
-		return trimSubtitleLeadingPunct(remainder), true
-	}
-	return "", false
-}
-
-// provisionalTailFromStreaming 根据稳定文本（committed/segment）从流式累计
-// 文本中提取仅用于显示的临时尾部；绝不修改稳定文本或进入翻译。
-func provisionalTailFromStreaming(committed, segment, streaming string) string {
-	if streaming == "" {
-		return ""
-	}
-	full := mergeSegmentText(committed, segment)
-	if segment != "" {
-		if tail, ok := stripNormalizedPrefix(streaming, segment); ok {
-			return tail
-		}
-		if committed != "" {
-			if tail, ok := stripNormalizedPrefix(streaming, full); ok {
-				return tail
-			}
-		}
-		if tail, ok := stripNormalizedSuffixPrefixOverlap(streaming, full); ok {
-			return tail
-		}
-		return streaming
-	}
-	if committed == "" {
-		return streaming
-	}
-	if tail, ok := stripNormalizedPrefix(streaming, committed); ok {
-		return tail
-	}
-	if tail, ok := stripReplayOverlap(streaming, committed); ok {
-		return tail
-	}
-	return streaming
-}
-
-func normalizedSuffixPrefixOverlap(prev, next string) (n int, nextByte int, ok bool) {
-	if prev == "" || next == "" {
-		return 0, 0, false
-	}
-	prevNorm := subtitleNormalizeText(prev)
-	nextNorm := subtitleNormalizeText(next)
-	if len(prevNorm.runes) == 0 || len(nextNorm.runes) == 0 {
-		return 0, 0, false
-	}
-	maxN := len(prevNorm.runes)
-	if maxN > maxMergeOverlapRunes {
-		maxN = maxMergeOverlapRunes
-	}
-	if len(nextNorm.runes) < maxN {
-		maxN = len(nextNorm.runes)
-	}
-	for n := maxN; n >= 2; n-- {
-		prevStart := len(prevNorm.runes) - n
-		match := true
-		for i := 0; i < n; i++ {
-			if prevNorm.runes[prevStart+i] != nextNorm.runes[i] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return n, nextNorm.ends[n-1], true
-		}
-	}
-	return 0, 0, false
-}
-
-// mergeSegmentTextNormalized 在精确重叠失败后，用忽略大小写/空白/标点的
-// 归一化后缀-前缀重叠合并重连回放文本；避免重复整段，并保留 next 的剩余格式。
-func mergeSegmentTextNormalized(prev, next string) string {
-	if prev == "" {
-		return next
-	}
-	if next == "" {
-		return prev
-	}
-	if n, off := overlapSuffixPrefix(prev, next); n > 0 {
-		return prev + next[off:]
-	}
-	if n, off, ok := normalizedSuffixPrefixOverlap(prev, next); ok && n >= 2 {
-		remainder := next[off:]
-		if remainder == "" {
-			return prev
-		}
-		// 若 prev 已以标点结尾，去掉 next 剩余部分开头的重复标点（如 "...world." + ". These."）。
-		if last, _ := utf8.DecodeLastRuneInString(prev); unicode.IsPunct(last) {
-			remainder = strings.TrimLeftFunc(remainder, unicode.IsPunct)
-		}
-		if strings.TrimSpace(remainder) == "" {
-			return prev
-		}
-		return prev + remainder
-	}
-	return prev + next
-}
-
-// mergeSegmentText 将新一段文本 next 合并到已有文本 prev 后，检测
-// prev 后缀与 next 前缀的重叠并去掉重复部分。按 rune 比较，避免切坏 UTF-8；
-// 精确重叠失败时回退到归一化重叠匹配（覆盖大小写/空白/标点差异的回放）。
-func mergeSegmentText(prev, next string) string {
-	if prev == "" {
-		return next
-	}
-	if next == "" {
-		return prev
-	}
-	if n, off := overlapSuffixPrefix(prev, next); n > 0 {
-		return prev + next[off:]
-	}
-	return mergeSegmentTextNormalized(prev, next)
-}
-
-func trimSuffixRunes(s string, n int) string {
-	if n <= 0 || s == "" {
-		return s
-	}
-	end := len(s)
-	for n > 0 && end > 0 {
-		_, size := utf8.DecodeLastRuneInString(s[:end])
-		if size <= 0 {
-			size = 1
-		}
-		end -= size
-		n--
-	}
-	return s[:end]
-}
-
-// subtitleTextBuffer 维护完整字幕文本：
-//   - segment 是当前服务端会话 results[0] 的最新累计文本，每次用整体替换；
-//   - committed 是已经结束/轮换过的历史段合并结果。
-//
-// 显示/复制用的完整文本 = mergeSegmentText(committed, segment)，
-// 跨段或重连重叠回放时通过前后缀去重避免重复。
-type subtitleTextBuffer struct {
-	committed string
-	segment   string
-}
-
-func (b *subtitleTextBuffer) setSegment(text string) string {
-	b.segment = text
-	return b.full()
-}
-
-func (b *subtitleTextBuffer) full() string {
-	return mergeSegmentText(b.committed, b.segment)
-}
-
-// commitSegment 把当前段合并进 committed 并清空 segment。
-// override 非空时用 override 作为本段最终文本（来自短超时 FinishSession）。
-// 若当前段此前已与 committed 后缀重叠，override 是对当前段的累计修正，
-// 先剥离 committed 中旧的被重叠后缀再合并 override，避免标点修正导致重复。
-func (b *subtitleTextBuffer) commitSegment(override string) string {
-	seg := b.segment
-	if override != "" {
-		if seg != "" {
-			if k, _ := overlapSuffixPrefix(b.committed, seg); k > 0 {
-				base := trimSuffixRunes(b.committed, k)
-				b.committed = mergeSegmentText(base, override)
-				b.segment = ""
-				return b.committed
-			}
-		}
-		seg = override
-	}
-	if seg != "" {
-		b.committed = mergeSegmentText(b.committed, seg)
-	}
-	b.segment = ""
-	return b.committed
-}
-
-func (b *subtitleTextBuffer) reset() {
-	b.committed = ""
-	b.segment = ""
-}
-
-func (b *subtitleTextBuffer) segmentRunes() int {
-	return utf8.RuneCountInString(b.segment)
-}
-
-// pickFinishSegmentText 从短超时 FinishSession 的返回文本中挑选当前段最终文本。
-// FinishSession 可能把同一会话的多个累计终稿用换行拼接，取最后一条非空行；
-// 如果看起来是累计修正则整体替换，否则按增量合并避免丢字。
-func pickFinishSegmentText(current, raw string) string {
-	if raw == "" {
-		return current
-	}
-	latest := raw
-	if strings.ContainsRune(raw, '\n') {
-		lines := strings.Split(raw, "\n")
-		for i := len(lines) - 1; i >= 0; i-- {
-			if strings.TrimSpace(lines[i]) != "" {
-				latest = lines[i]
-				break
-			}
-		}
-	}
-	if strings.TrimSpace(latest) == "" {
-		return current
-	}
-	if current == "" || latest == current {
-		return latest
-	}
-	if strings.HasPrefix(latest, current) || strings.HasPrefix(current, latest) {
-		return latest
-	}
-	if commonPrefixRunes(current, latest) >= 2 {
-		return latest
-	}
-	return mergeSegmentText(current, latest)
-}
-
-func commonPrefixRunes(a, b string) int {
-	ar := []rune(a)
-	br := []rune(b)
-	n := len(ar)
-	if len(br) < n {
-		n = len(br)
-	}
-	i := 0
-	for i < n && ar[i] == br[i] {
-		i++
-	}
-	return i
-}
-
-// subtitleRotationPolicy 定义实时字幕长时运行的会话轮换阈值。
-type subtitleRotationPolicy struct {
-	MinInterval     time.Duration
-	HardMaxDuration time.Duration
-	SoftTextRunes   int
-	HardTextRunes   int
-}
-
-var defaultSubtitleRotationPolicy = subtitleRotationPolicy{
-	MinInterval:     60 * time.Second,
-	HardMaxDuration: 120 * time.Second,
-	SoftTextRunes:   160,
-	HardTextRunes:   300,
-}
-
-type subtitleRotationInput struct {
-	Elapsed      time.Duration
-	SegmentRunes int
-	GotFinal     bool
-	SilenceHeld  bool
-}
-
-type subtitleRotationDecision struct {
-	Rotate bool
-	Reason string
-}
-
-func evaluateSubtitleRotation(in subtitleRotationInput, p subtitleRotationPolicy) subtitleRotationDecision {
-	if in.Elapsed >= p.HardMaxDuration {
-		return subtitleRotationDecision{Rotate: true, Reason: "hard-duration"}
-	}
-	if in.SegmentRunes >= p.HardTextRunes {
-		return subtitleRotationDecision{Rotate: true, Reason: "hard-text"}
-	}
-	if in.Elapsed >= p.MinInterval && in.SegmentRunes >= p.SoftTextRunes && (in.GotFinal || in.SilenceHeld) {
-		if in.GotFinal {
-			return subtitleRotationDecision{Rotate: true, Reason: "soft-text-final"}
-		}
-		return subtitleRotationDecision{Rotate: true, Reason: "soft-text-silence"}
-	}
-	return subtitleRotationDecision{}
-}
-
-// subtitleStreamChunkPolicy 定义只有流式临时尾部增长、没有服务端优化结果时的
-// 主动切块策略。稳定段文本仍由旧 rotation policy 优先处理。
-type subtitleStreamChunkPolicy struct {
-	SoftDuration time.Duration
-	HardDuration time.Duration
-	SoftRunes    int
-	HardRunes    int
-}
-
-var defaultSubtitleStreamChunkPolicy = subtitleStreamChunkPolicy{
-	SoftDuration: subtitleStreamChunkSoftDuration,
-	HardDuration: subtitleStreamChunkHardDuration,
-	SoftRunes:    subtitleStreamChunkSoftRunes,
-	HardRunes:    subtitleStreamChunkHardRunes,
-}
-
-type subtitleStreamChunkInput struct {
-	HasProvisional bool
-	ProvisionalAge time.Duration
-	PendingRunes   int
-	SoftPauseHeld  bool
-}
-
-// evaluateSubtitleStreamChunk 判断当前是否应主动轮换以拿到服务端优化终稿：
-//   - hard：存在 provisional 且达到硬时间/硬字符阈值（保证 60s+ 连续语音也有进展）；
-//   - soft：存在 provisional 且达到软阈值，并检测到 250ms 短停顿（切点更干净）。
-//
-// 硬阈值优先于软停顿；没有 provisional 一律不切。
-func evaluateSubtitleStreamChunk(in subtitleStreamChunkInput, p subtitleStreamChunkPolicy) subtitleRotationDecision {
-	if !in.HasProvisional {
-		return subtitleRotationDecision{}
-	}
-	if in.ProvisionalAge >= p.HardDuration || in.PendingRunes >= p.HardRunes {
-		return subtitleRotationDecision{Rotate: true, Reason: "stream-chunk-hard"}
-	}
-	if (in.ProvisionalAge >= p.SoftDuration || in.PendingRunes >= p.SoftRunes) && in.SoftPauseHeld {
-		return subtitleRotationDecision{Rotate: true, Reason: "stream-chunk-pause"}
-	}
-	return subtitleRotationDecision{}
-}
-
-const (
-	subtitleSilenceEnterLevel = 0.02
-	subtitleSilenceExitLevel  = 0.06
-	subtitleSilenceHold       = 650 * time.Millisecond
-	subtitleSilenceSoftHold   = subtitleStreamChunkPauseHold
-)
-
-// silenceTracker 用 pcmLevel 做滞回判断：低于 enter 进入静音，
-// 高于 exit 才退出静音；连续静音达到 650ms 算旧版稳定静音点，达到 250ms
-// 算流式切块用的短停顿。退出静音或整体重置时两者一起清零。
-type silenceTracker struct {
-	inSilence bool
-	since     time.Time
-	held      bool
-	softHeld  bool
-}
-
-func (s *silenceTracker) update(level float64, now time.Time) {
-	if !s.inSilence {
-		if level <= subtitleSilenceEnterLevel {
-			s.inSilence = true
-			s.since = now
-			s.held = false
-			s.softHeld = false
-		}
-		return
-	}
-	if level >= subtitleSilenceExitLevel {
-		s.inSilence = false
-		s.held = false
-		s.softHeld = false
-		return
-	}
-	elapsed := now.Sub(s.since)
-	if !s.softHeld && elapsed >= subtitleSilenceSoftHold {
-		s.softHeld = true
-	}
-	if !s.held && elapsed >= subtitleSilenceHold {
-		s.held = true
-	}
-}
-
-func (s *silenceTracker) heldNow() bool {
-	return s.inSilence && s.held
-}
-
-func (s *silenceTracker) softHeldNow() bool {
-	return s.inSilence && s.softHeld
-}
-
-// subtitleSoftWrapPunct 判断显示软换行优先切分的标点。
-func subtitleSoftWrapPunct(r rune) bool {
-	switch r {
-	case ',', '，', '、', ';', '；', ':', '：', '—', '–', '…',
-		'.', '。', '!', '！', '?', '？':
-		return true
-	}
-	return false
-}
-
-// subtitleDisplayWrapLimit 根据行内 CJK 字符占比选择显示行宽上限：
-// 中文为主约 36 字，英文/其它约 72 字符。
-func subtitleDisplayWrapLimit(line string) int {
-	total, cjk := 0, 0
-	for _, r := range line {
-		if unicode.IsSpace(r) {
-			continue
-		}
-		total++
-		if unicode.Is(unicode.Han, r) {
-			cjk++
-		}
-	}
-	if total > 0 && cjk*3 >= total {
-		return subtitleDisplayWrapCJKRunes
-	}
-	return subtitleDisplayWrapLatinRunes
-}
-
-// wrapSubtitleDisplayLine 把单行超长文本按显示上限软换行：
-// 优先在靠后的软标点后切分，其次在空格处切分，最后才按 rune 硬切。
-// 只可能省去换行边界处的单个空白字符，绝不删除/替换文字、数字或标点。
-func wrapSubtitleDisplayLine(line string) []string {
-	if line == "" {
-		return []string{""}
-	}
-	runes := []rune(line)
-	limit := subtitleDisplayWrapLimit(line)
-	if len(runes) <= limit {
-		return []string{line}
-	}
-	var out []string
-	start := 0
-	minPunctCut := limit / 3
-	if minPunctCut < 1 {
-		minPunctCut = 1
-	}
-	for start < len(runes) {
-		if len(runes)-start <= limit {
-			out = append(out, string(runes[start:]))
-			break
-		}
-		windowEnd := start + limit
-		emitEnd := -1
-		nextStart := -1
-
-		// 1) 靠后的软标点优先（避免每行开头很短的碎片）。
-		bestPunct := -1
-		for i := windowEnd - 1; i >= start; i-- {
-			if subtitleSoftWrapPunct(runes[i]) {
-				bestPunct = i
-				break
-			}
-		}
-		if bestPunct >= start && bestPunct+1-start >= minPunctCut {
-			emitEnd = bestPunct + 1
-			nextStart = emitEnd
-		} else {
-			// 2) 空格/词边界。
-			bestSpace := -1
-			for i := windowEnd - 1; i >= start; i-- {
-				if unicode.IsSpace(runes[i]) {
-					bestSpace = i
-					break
-				}
-			}
-			if bestSpace > start {
-				emitEnd = bestSpace
-				nextStart = bestSpace + 1
-			} else {
-				// 3) 硬切（rune 边界，UTF-8 安全）。
-				emitEnd = windowEnd
-				nextStart = windowEnd
-			}
-		}
-		if emitEnd <= start {
-			// 极端情况（行首就是可切字符）保证前进。
-			emitEnd = windowEnd
-			nextStart = windowEnd
-		}
-		// 标点切分/硬切后若紧跟单个空白，省去该空白避免下一行行首空格。
-		if nextStart < len(runes) && unicode.IsSpace(runes[nextStart]) && nextStart == emitEnd {
-			nextStart++
-		}
-		out = append(out, string(runes[start:emitEnd]))
-		start = nextStart
-	}
-	return out
-}
-
-// wrapSubtitleDisplayText 对显示文本逐行软换行（保留原换行语义）。
-func wrapSubtitleDisplayText(text string) string {
-	if text == "" {
-		return ""
-	}
-	lines := strings.Split(text, "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		out = append(out, wrapSubtitleDisplayLine(line)...)
-	}
-	return strings.Join(out, "\n")
-}
-
-func subtitleReplayStart(boundary, oldest int64, replayFrames int) int64 {
-	start := boundary - int64(replayFrames)
-	if start < oldest {
-		start = oldest
-	}
-	return start
+// subtitleNewTranslateClient 仅在用户开启字幕自动翻译时才会被调用，
+// 关闭时不会创建 translate.Client，也不会发起任何网络请求。
+var subtitleNewTranslateClient = func() subtitle.TranslatorClient {
+	return translate.NewClient()
 }
 
 // subtitleManager 管理字幕运行的启停与互斥；由 Engine.mu 串行化与听写模式的切换。
@@ -912,10 +161,10 @@ type subtitleRun struct {
 	captureFailed atomic.Bool
 
 	mu               sync.Mutex
-	text             subtitleTextBuffer
+	text             subtitle.TextBuffer
 	provisional      string    // 仅显示的流式临时尾部；绝不进入 r.text 或翻译缓存
 	provisionalSince time.Time // 当前 provisional 从空变为非空的起点，供主动切块计时
-	silence          silenceTracker
+	silence          subtitle.SilenceTracker
 	stopping         bool
 	status           string
 	level            tray.OverlayLevel
@@ -931,7 +180,7 @@ type subtitleRun struct {
 	// displayMu 串行化悬浮窗/托盘字幕推送：ASR 更新与翻译异步回调
 	// 都从最新状态刷新显示，避免旧译文或旧文本覆盖新字幕。
 	displayMu  sync.Mutex
-	translator *subtitleTranslation // 仅在开启自动翻译时创建；受 mu 保护
+	translator *subtitle.Translation // 仅在开启自动翻译时创建；受 mu 保护
 }
 
 func newSubtitleRun(eng *Engine) *subtitleRun {
@@ -964,12 +213,12 @@ func (r *subtitleRun) initTranslation() {
 		log.Printf("[SUB][TRANS] load config failed: %v", err)
 		return
 	}
-	opts := defaultSubtitleTranslateOptions()
-	if cfg.Lines >= store.SubtitleMinLines && cfg.Lines <= store.SubtitleMaxLines {
+	opts := subtitle.DefaultTranslateOptions()
+	if cfg.Lines >= config.SubtitleMinLines && cfg.Lines <= config.SubtitleMaxLines {
 		// 翻译活跃窗口 = 当前显示行数 + 1 行进入缓冲，避免 10 行模式下可见旧行不翻译。
-		opts.activeLines = cfg.Lines + 1
+		opts.ActiveLines = cfg.Lines + 1
 	}
-	tr := newSubtitleTranslationIfEnabled(
+	tr := subtitle.NewTranslationIfEnabled(
 		r.stopCtx,
 		cfg.TranslateToChinese,
 		subtitleNewTranslateClient,
@@ -1071,7 +320,7 @@ func stopSubtitleUI(
 ) {
 	setLevel(0)
 	setFullText(full)
-	updateOverlay(status, tailWindow(full, subtitleTailRunes), level)
+	updateOverlay(status, subtitle.TailWindow(full, subtitleTailRunes), level)
 	hideOverlay()
 	setActive(false)
 }
@@ -1153,14 +402,14 @@ func (r *subtitleRun) notifySystemAudioFallback() {
 
 func (r *subtitleRun) resetSilenceForSourceSwitch() {
 	r.mu.Lock()
-	r.silence = silenceTracker{}
+	r.silence = subtitle.SilenceTracker{}
 	r.mu.Unlock()
 }
 
 func (r *subtitleRun) pushDisplay(full string) {
 	app := r.eng.app
 	app.SetSubtitleFullText(full)
-	app.SetSubtitleText(tailWindow(full, subtitleTailRunes))
+	app.SetSubtitleText(subtitle.TailWindow(full, subtitleTailRunes))
 }
 
 // displayTextLocked 组合稳定行（已翻译优先）与仅显示的流式临时尾部，并仅对显示副本做
@@ -1170,9 +419,9 @@ func (r *subtitleRun) displayTextLocked() string {
 	if r.translator != nil {
 		stable = r.translator.Display()
 	} else {
-		stable = formatSubtitleLines(r.text.full())
+		stable = subtitle.FormatLines(r.text.Full())
 	}
-	provisional := formatSubtitleLines(r.provisional)
+	provisional := subtitle.FormatLines(r.provisional)
 	var display string
 	switch {
 	case stable == "":
@@ -1182,7 +431,7 @@ func (r *subtitleRun) displayTextLocked() string {
 	default:
 		display = stable + "\n" + provisional
 	}
-	return wrapSubtitleDisplayText(display)
+	return subtitle.WrapDisplayText(display)
 }
 
 // refreshDisplay 从最新源文本/译文缓存/临时尾部刷新悬浮窗与“复制全部字幕”。
@@ -1199,7 +448,7 @@ func (r *subtitleRun) refreshDisplay() {
 // provisional 从空变非空时记录起始时间；非空持续更新保持起点；变空则清零。
 func (r *subtitleRun) applyStreamingResult(text string) {
 	r.mu.Lock()
-	provisional := provisionalTailFromStreaming(r.text.committed, r.text.segment, text)
+	provisional := subtitle.ProvisionalTailFromStreaming(r.text.Committed, r.text.Segment, text)
 	if provisional == r.provisional {
 		r.mu.Unlock()
 		return
@@ -1219,7 +468,7 @@ func (r *subtitleRun) applyStreamingResult(text string) {
 // 用整体替换源缓冲并刷新分行显示/翻译；StreamingTail 作为仅显示的临时尾部。
 func (r *subtitleRun) applyOptimizedSegmentResult(text, streamingTail string) {
 	r.mu.Lock()
-	full := r.text.setSegment(text)
+	full := r.text.SetSegment(text)
 	r.provisional = strings.TrimSpace(streamingTail)
 	if r.provisional != "" {
 		r.provisionalSince = time.Now()
@@ -1240,7 +489,7 @@ func (r *subtitleRun) commitSegment(override string) string {
 	r.mu.Lock()
 	r.provisional = ""
 	r.provisionalSince = time.Time{}
-	full := r.text.commitSegment(override)
+	full := r.text.CommitSegment(override)
 	if r.translator != nil {
 		r.translator.UpdateOptimized(full)
 	}
@@ -1259,7 +508,7 @@ func (r *subtitleRun) clearProvisional() {
 func (r *subtitleRun) currentSegment() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.text.segment
+	return r.text.Segment
 }
 
 func (r *subtitleRun) currentProvisional() string {
@@ -1273,11 +522,11 @@ func (r *subtitleRun) currentProvisional() string {
 func (r *subtitleRun) finishCommitText(res string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	current := r.text.segment
-	latest := pickFinishSegmentText(current, res)
+	current := r.text.Segment
+	latest := subtitle.PickFinishSegmentText(current, res)
 	if strings.TrimSpace(res) == "" {
 		if prov := strings.TrimSpace(r.provisional); prov != "" {
-			latest = mergeSegmentText(current, prov)
+			latest = subtitle.MergeSegmentText(current, prov)
 		}
 	}
 	return latest
@@ -1285,15 +534,15 @@ func (r *subtitleRun) finishCommitText(res string) string {
 
 func (r *subtitleRun) shouldRotate(now time.Time, sessionStart time.Time, gotFinal bool) (bool, string) {
 	r.mu.Lock()
-	segRunes := r.text.segmentRunes()
-	silenceHeld := r.silence.heldNow()
+	segRunes := r.text.SegmentRunes()
+	silenceHeld := r.silence.HeldNow()
 	r.mu.Unlock()
-	decision := evaluateSubtitleRotation(subtitleRotationInput{
+	decision := subtitle.EvaluateRotation(subtitle.RotationInput{
 		Elapsed:      now.Sub(sessionStart),
 		SegmentRunes: segRunes,
 		GotFinal:     gotFinal,
 		SilenceHeld:  silenceHeld,
-	}, defaultSubtitleRotationPolicy)
+	}, subtitle.DefaultRotationPolicy)
 	return decision.Rotate, decision.Reason
 }
 
@@ -1304,8 +553,8 @@ func (r *subtitleRun) shouldStreamChunk(now time.Time) (bool, string) {
 	r.mu.Lock()
 	hasProvisional := r.provisional != ""
 	since := r.provisionalSince
-	pendingRunes := r.text.segmentRunes() + utf8.RuneCountInString(r.provisional)
-	softPauseHeld := r.silence.softHeldNow()
+	pendingRunes := r.text.SegmentRunes() + utf8.RuneCountInString(r.provisional)
+	softPauseHeld := r.silence.SoftHeldNow()
 	r.mu.Unlock()
 	if !hasProvisional || since.IsZero() {
 		return false, ""
@@ -1314,12 +563,12 @@ func (r *subtitleRun) shouldStreamChunk(now time.Time) (bool, string) {
 	if age < 0 {
 		age = 0
 	}
-	decision := evaluateSubtitleStreamChunk(subtitleStreamChunkInput{
+	decision := subtitle.EvaluateStreamChunk(subtitle.StreamChunkInput{
 		HasProvisional: hasProvisional,
 		ProvisionalAge: age,
 		PendingRunes:   pendingRunes,
 		SoftPauseHeld:  softPauseHeld,
-	}, defaultSubtitleStreamChunkPolicy)
+	}, subtitle.DefaultStreamChunkPolicy)
 	return decision.Rotate, decision.Reason
 }
 
@@ -1427,7 +676,7 @@ func captureSubtitleSystemWithMicFallback(ctx context.Context, cb func([]byte) e
 // 进程解析，失败回退系统声音（系统声音失败再走现有麦克风回退）。运行期间通过
 // WaitProcessExit 监控目标退出，退出后取消本次进程采集并无缝切换系统回环；
 // 这些都发生在同一采集 goroutine 内，不重启 encode/history，也不置 captureFailed。
-func captureSubtitleProcessSource(ctx context.Context, cfg store.SubtitleAudioConfig, cb func([]byte) error) error {
+func captureSubtitleProcessSource(ctx context.Context, cfg config.SubtitleAudioConfig, cb func([]byte) error) error {
 	if !subtitleProcessSupportedFn() {
 		log.Printf("[SUB][AUDIO] process loopback unsupported, path=%q fallback=system reason=unsupported", cfg.ProcessPath)
 		notifySubtitleFallback(ctx, subtitleStatusProcessUnsupported)
@@ -1492,21 +741,21 @@ func captureSubtitleProcessSource(ctx context.Context, cfg store.SubtitleAudioCo
 // captureSubtitleSource 根据字幕输入源配置选择麦克风、指定程序或系统声音（默认）。
 // 系统声音采集失败且非 context 取消时，自动回退到默认麦克风继续采集；
 // 指定程序不可用/未运行/退出/采集失败时回退系统声音，再失败才走麦克风回退。
-func captureSubtitleSource(ctx context.Context, cfg store.SubtitleAudioConfig, cb func([]byte) error) error {
+func captureSubtitleSource(ctx context.Context, cfg config.SubtitleAudioConfig, cb func([]byte) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	switch cfg.Source {
-	case store.AudioSourceMic:
+	case config.AudioSourceMic:
 		return subtitleCaptureDeviceFn(ctx, sampleRate, channels, frameDuration, cfg.DeviceID, cb)
-	case store.AudioSourceProcess:
+	case config.AudioSourceProcess:
 		return captureSubtitleProcessSource(ctx, cfg, cb)
 	default:
 		return captureSubtitleSystemWithMicFallback(ctx, cb)
 	}
 }
 
-func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
+func (r *subtitleRun) captureLoop(enc audio.FrameEncoder) {
 	defer func() {
 		enc.Close()
 		close(r.captureDone)
@@ -1516,12 +765,12 @@ func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
 	cfg, srcErr := subtitleLoadAudioConfigFn()
 	if srcErr != nil {
 		log.Printf("[SUB][AUDIO] load subtitle audio config failed: %v, default system", srcErr)
-		cfg = store.SubtitleAudioConfig{Source: store.AudioSourceSystem, DeviceID: mic.DefaultDeviceID}
+		cfg = config.SubtitleAudioConfig{Source: config.AudioSourceSystem, DeviceID: mic.DefaultDeviceID}
 	}
 	switch cfg.Source {
-	case store.AudioSourceMic:
+	case config.AudioSourceMic:
 		log.Printf("[SUB][AUDIO] source=mic device=%d", cfg.DeviceID)
-	case store.AudioSourceProcess:
+	case config.AudioSourceProcess:
 		log.Printf("[SUB][AUDIO] source=process path=%q pid=%d start=%d", cfg.ProcessPath, cfg.ProcessPID, cfg.ProcessStartTime)
 	default:
 		log.Printf("[SUB][AUDIO] source=system")
@@ -1548,7 +797,7 @@ func (r *subtitleRun) captureLoop(enc *asr.OpusEncoder) {
 
 		now := time.Now()
 		r.mu.Lock()
-		r.silence.update(raw, now)
+		r.silence.Update(raw, now)
 		r.mu.Unlock()
 
 		opusData, encErr := enc.Encode(pcm)
@@ -1587,7 +836,7 @@ func (r *subtitleRun) loop() {
 	if r.ctx.Err() != nil || r.stopRequested() {
 		return
 	}
-	enc, err := asr.NewOpusEncoder(sampleRate, channels, frameDuration)
+	enc, err := opus.NewOpusEncoder(sampleRate, channels, frameDuration)
 	if err != nil {
 		log.Printf("[SUB] encoder init failed: %v", err)
 		r.mu.Lock()
@@ -1631,7 +880,7 @@ func (r *subtitleRun) loop() {
 			log.Printf("[SUB][CONN] StartSession failed: %v", err)
 			r.setStatusIfNotStopping(subtitleStatusReconnecting, tray.OverlayRecording)
 			attempt++
-			backoff := subtitleRetryBackoff(attempt)
+			backoff := subtitle.RetryBackoff(attempt)
 			log.Printf("[SUB][RETRY] attempt %d wait %dms: %v", attempt, backoff.Milliseconds(), err)
 			r.eng.client.Reset()
 			r.eng.prewarm()
@@ -1689,7 +938,7 @@ func (r *subtitleRun) loop() {
 			latest := r.finishCommitText(res)
 			r.commitSegment(latest)
 			oldest := r.hist.oldest()
-			startAt := subtitleReplayStart(boundary, oldest, subtitleReplayFrames)
+			startAt := subtitle.ReplayStart(boundary, oldest, subtitleReplayFrames)
 			nextStart = startAt
 			attempt = 0
 			log.Printf("[SUB][ROTATE] committed, nextStart=%d replay=%d", startAt, boundary-startAt)
@@ -1706,13 +955,13 @@ func (r *subtitleRun) loop() {
 			r.clearProvisional()
 			r.commitSegment("")
 			oldest := r.hist.oldest()
-			nextStart = subtitleReplayStart(boundary, oldest, subtitleReplayFrames)
+			nextStart = subtitle.ReplayStart(boundary, oldest, subtitleReplayFrames)
 			if r.stopRequested() || r.ctx.Err() != nil {
 				return
 			}
 			r.setStatusIfNotStopping(subtitleStatusReconnecting, tray.OverlayRecording)
 			attempt++
-			backoff := subtitleRetryBackoff(attempt)
+			backoff := subtitle.RetryBackoff(attempt)
 			log.Printf("[SUB][RETRY] reconnect attempt %d wait %dms: %v", attempt, backoff.Milliseconds(), cs.lastErr)
 			r.eng.client.Reset()
 			r.eng.prewarm()
