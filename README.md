@@ -15,7 +15,7 @@ git clone https://github.com/badafans/doubaoime-asr.git
 cd doubaoime-asr
 ```
 
-### 构建
+### 构建 Windows 版
 
 ```powershell
 set CGO_ENABLED=0
@@ -31,6 +31,20 @@ GOOS=linux go build ./asr ./sami ./translate ./device ./internal/core/...
 ```
 
 详见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+### 构建 Android 版
+
+Android 工具链不安装到系统目录，全部放在 gitignored 的 `.android-dev/` 中（SDK/裁剪 NDK/libopus/Go 缓存/本地 debug 签名，可整体删除）。复用本机已有的 Go 1.26.4、JDK 21、CMake、MinGW make；不需要 Android Studio / Gradle / Kotlin / AndroidX。
+
+```powershell
+# 首次或组件缺失时下载并裁剪工具链（已存在则跳过）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/android/bootstrap.ps1
+
+# 构建正式 APK（Java App + Go JNI 桥接 + 静态 libopus）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/android/build-app.ps1
+```
+
+输出：`.android-dev/out/app/doubaoime-android.apk`（minSdk 31 / targetSdk 36，x86_64 + arm64-v8a，16KB 页对齐，v3 debug 签名）。详细前置条件与验证项见 [scripts/android/README.md](scripts/android/README.md)。
 
 ### 运行
 
@@ -77,7 +91,15 @@ reg add "HKCU\Software\DoubaoIME" /v Hotkey /d "Ctrl+Shift+Z" /f
 支持修饰键：`Alt`、`Ctrl`、`Shift`、`Win`  
 支持键：`A`-`Z`、`0`-`9`、`F1`-`F12`、`Space`、`Enter`、`Tab` 等
 
----
+### Android 版功能
+
+- 打开即设置页：初始化状态、权限/无障碍状态、**开启悬浮球**、**开启实时字幕**、字幕来源（仅麦克风 / 系统声音）、**自动翻译为中文**。
+- 不做全局快捷键、不做输入法；听写以可拖动悬浮球为主，底部悬浮窗显示状态/文字/电平并提供独立可点击的“完成”按钮；结束后优先通过可选无障碍服务粘贴到当前焦点输入框，未开启或失败则复制到剪贴板并 Toast 提示。
+- 实时字幕使用点击穿透悬浮窗；系统声音通过 `MediaProjection` 每次开启时由用户点允许后以 `AudioPlaybackCapture` 采集，仅支持可被采集的媒体声音（无分应用/进程采集；DRM/禁止采集的应用无法采集；Android 15+ 锁屏可能自动停止）。
+- 常驻前台通知替代系统托盘，通知内可关闭悬浮球/停止字幕；点击悬浮球开始听写、再点或点“完成”结束；服务在设置页可见时启动。
+- 设置与凭证保存在应用私有 SharedPreferences（`allowBackup=false`），不记录 token/device_id 日志；无障碍为可选设置，Android 13+ 侧载若开启受限需先在系统设置允许受限设置。
+- **已验证范围**：MuMu Android 12（API 32/x86_64）上的真实设备注册/就绪、设置页与权限状态、悬浮球开关/拖动/持久化/冷启动恢复、听写开始/完成、实时字幕麦克风源与系统声音 MediaProjection 授权采集、通知操作、无障碍服务绑定；以及 16KB 对齐、静态 libopus 与签名构建校验。
+- **尚未在真机/新系统验证的风险**：Android 13+ `POST_NOTIFICATIONS` 运行时权限、Android 14+ 前台服务/MediaProjection 时序强制、Android 15+/16 锁屏自动停止与 16KB 页设备、arm64 真机运行、跨应用无障碍实际粘贴（含密码框/不可编辑/焦点切换回退）以及长文本悬浮窗滚动的真实语音场景。
 
 ## 项目结构
 
@@ -89,7 +111,8 @@ online_asr_go/
 ├── device/                # 可移植：设备注册 + Token 获取
 ├── internal/
 │   ├── core/              # 可移植核心（纯 Go，无 Windows/CGO）
-│   │   ├── audio/         # 混音格式解析/下混/重采样/PCM 帧编码 + FrameEncoder 接口
+│   │   ├── engine/        # 可移植听写/实时字幕状态机、生命周期、异步投递协议与 UI/采集端口
+│   │   ├── audio/         # 混音格式解析/下混/重采样/PCM 帧编码/FrameConverter + FrameEncoder 接口
 │   │   ├── config/        # 字幕/悬浮球/字幕音频源配置模型、默认值、归一化与解析
 │   │   ├── subtitle/      # 字幕分句/分行/重叠合并/临时尾部/翻译调度缓存/软换行/轮换与静音策略
 │   │   └── delivery/      # 听写结果投递决策与副作用编排（输入/剪贴板/Toast 回退）
@@ -100,13 +123,18 @@ online_asr_go/
 │           ├── opus/      # 基于 opusenc 的 PCM→Opus 帧编码适配
 │           ├── store/     # 注册表持久化：凭证/热键/开机启动/音频/字幕/悬浮球配置
 │           └── tray/      # Win32 UI：悬浮窗、字幕、悬浮球、Toast、设置、托盘、剪贴板输入
+├── android/
+│   ├── app/               # 纯 Java Android App（设置页/悬浮球/字幕/前后台服务/无障碍/音频采集）
+│   └── bridge/            # Go JNI 桥接（libdoubaoime.so，//go:build android && cgo，链接静态 libopus）
+├── scripts/
+│   └── android/           # 本地最小 Android 工具链引导/bootstrap 与 smoke/app 构建脚本（输出到 .android-dev/）
 ├── cmd/
-│   ├── tray/              # Windows GUI 入口：听写状态机、字幕循环/轮换/重连（//go:build windows）
+│   ├── tray/              # Windows GUI 入口/Windows 适配器（引擎在 internal/core/engine，//go:build windows）
 │   │   ├── main.go
 │   │   ├── subtitle.go
 │   │   └── rsrc.syso      # exe 图标/版本信息/清单资源
 │   └── ...                # 辅助开发命令（asr_client/decode_frames/pcm_test/register 可移植；mictest/transcribe 为 Windows）
-├── ARCHITECTURE.md        # 分层架构、依赖规则与 Android 迁移路线
+├── ARCHITECTURE.md        # 分层架构、依赖规则、JNI 契约与 Android 方案
 ├── go.mod / go.sum
 ├── build.bat              # Windows 构建脚本（单 GUI exe）
 └── doubaoime.exe          # 预构建二进制（git 跟踪）
@@ -121,7 +149,7 @@ online_asr_go/
 代码按“共享可移植核心 + 平台实现 + 入口”分层，便于后续复用同一套 ASR/字幕/投递逻辑开发 Android 版本：
 
 - 可移植协议包：`asr`、`sami`、`translate`、`device`（无 Windows/CGO 依赖）。
-- 可移植核心：`internal/core/audio`、`config`、`subtitle`、`delivery`（纯 Go，可 `GOOS=linux` 构建/测试）。
+- 可移植核心：`internal/core/engine`、`audio`、`config`、`subtitle`、`delivery`（纯 Go，可 `GOOS=linux` 构建/测试）。
 - Windows 平台：`internal/platform/windows/{mic,opusenc,opus,store,tray}` 与 `cmd/tray`，全部带 `//go:build windows` 标签；注册表键名与旧版迁移行为保持不变，`opus.dll` 仍内嵌并从内存加载。
 - 详细依赖规则、构建标签与 Android 迁移步骤见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 

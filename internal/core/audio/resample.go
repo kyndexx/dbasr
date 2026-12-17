@@ -24,6 +24,83 @@ type MixFormat struct {
 	IsFloat       bool
 }
 
+// validateMixFormat performs complete structural and encoding validation for a
+// MixFormat so DecodeMixToMono/FrameConverter never panic on malformed input.
+// Supported encodings mirror ParseWaveFormatBytes/DecodeMixToMono:
+//   - WaveFormatTagPCM with IsFloat=false and 8/16/24/32-bit samples
+//   - WaveFormatTagIEEEFloat with IsFloat=true and 32/64-bit samples
+//
+// BlockAlign must be present and equal FrameStride; SampleStride must be at
+// least one sample wide and fit inside a frame without exceeding FrameStride;
+// the final channel's sample must fully fit inside FrameStride.
+func validateMixFormat(f MixFormat) error {
+	if f.Channels <= 0 {
+		return fmt.Errorf("mic: invalid mix format: channels=%d", f.Channels)
+	}
+	if f.SampleRate <= 0 {
+		return fmt.Errorf("mic: invalid mix format: sample rate=%d", f.SampleRate)
+	}
+	if f.BlockAlign <= 0 {
+		return fmt.Errorf("mic: invalid mix format: block align=%d", f.BlockAlign)
+	}
+	if f.FrameStride <= 0 {
+		return fmt.Errorf("mic: invalid mix format: frame stride=%d", f.FrameStride)
+	}
+	if f.SampleStride <= 0 {
+		return fmt.Errorf("mic: invalid mix format: sample stride=%d", f.SampleStride)
+	}
+	if f.BitsPerSample <= 0 {
+		return fmt.Errorf("mic: invalid mix format: bits per sample=%d", f.BitsPerSample)
+	}
+
+	switch f.FormatTag {
+	case WaveFormatTagPCM:
+		if f.IsFloat {
+			return fmt.Errorf("mic: invalid mix format: PCM tag with IsFloat=true")
+		}
+		switch f.BitsPerSample {
+		case 8, 16, 24, 32:
+		default:
+			return fmt.Errorf("mic: unsupported PCM mix format: %d-bit", f.BitsPerSample)
+		}
+	case WaveFormatTagIEEEFloat:
+		if !f.IsFloat {
+			return fmt.Errorf("mic: invalid mix format: IEEE float tag with IsFloat=false")
+		}
+		if f.BitsPerSample != 32 && f.BitsPerSample != 64 {
+			return fmt.Errorf("mic: unsupported float mix format: %d-bit", f.BitsPerSample)
+		}
+	default:
+		return fmt.Errorf("mic: unsupported mix format tag 0x%04X", f.FormatTag)
+	}
+
+	bytesPerSample := (f.BitsPerSample + 7) / 8
+	if bytesPerSample <= 0 {
+		return fmt.Errorf("mic: invalid bits per sample %d", f.BitsPerSample)
+	}
+	if f.SampleStride < bytesPerSample {
+		return fmt.Errorf("mic: invalid mix format: sample stride %d smaller than %d bytes per sample",
+			f.SampleStride, bytesPerSample)
+	}
+	if f.SampleStride > f.FrameStride {
+		return fmt.Errorf("mic: invalid mix format: sample stride %d exceeds frame stride %d",
+			f.SampleStride, f.FrameStride)
+	}
+	if f.BlockAlign != f.FrameStride {
+		return fmt.Errorf("mic: invalid mix format: block align %d != frame stride %d",
+			f.BlockAlign, f.FrameStride)
+	}
+	if f.FrameStride < bytesPerSample {
+		return fmt.Errorf("mic: invalid mix format: frame stride %d smaller than %d bytes per sample",
+			f.FrameStride, bytesPerSample)
+	}
+	if f.Channels-1 > (f.FrameStride-bytesPerSample)/f.SampleStride {
+		return fmt.Errorf("mic: invalid mix format: frame stride %d too small for %d channels at sample stride %d (%d bytes/sample)",
+			f.FrameStride, f.Channels, f.SampleStride, bytesPerSample)
+	}
+	return nil
+}
+
 // ParseWaveFormatBytes 解析 WAVEFORMATEX / WAVEFORMATEXTENSIBLE 原始字节。
 // Windows 头文件中 WAVEFORMATEX 按 1 字节紧凑对齐（18 字节），
 // WAVEFORMATEXTENSIBLE 的 SubFormat GUID 位于偏移 24。
@@ -107,16 +184,18 @@ func ParseWaveFormatBytes(b []byte) (MixFormat, error) {
 }
 
 // DecodeMixToMono 将 WASAPI 混音格式的原始字节流下混为单声道 float64（范围约 [-1,1]）。
+// f 必须通过完整格式校验（如 ParseWaveFormatBytes/PCM16MixFormat 的返回值）；
+// 非法格式（包括会越界的 stride/通道/采样宽度组合）一律返回错误而不会 panic。
 func DecodeMixToMono(raw []byte, frames int, f MixFormat) ([]float64, error) {
+	if err := validateMixFormat(f); err != nil {
+		return nil, err
+	}
 	if frames <= 0 {
 		return nil, nil
 	}
-	if f.Channels <= 0 || f.FrameStride <= 0 || f.SampleStride <= 0 {
-		return nil, fmt.Errorf("mic: invalid mix format for decoding")
-	}
-	need := frames * f.FrameStride
-	if len(raw) < need {
-		return nil, fmt.Errorf("mic: audio buffer too short: got %d bytes, need %d", len(raw), need)
+	if frames > len(raw)/f.FrameStride {
+		return nil, fmt.Errorf("mic: audio buffer too short: got %d bytes for %d frames of %d-byte stride",
+			len(raw), frames, f.FrameStride)
 	}
 	out := make([]float64, frames)
 	invCh := 1.0 / float64(f.Channels)

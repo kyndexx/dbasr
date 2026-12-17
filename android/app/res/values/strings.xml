@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">豆包语音输入</string>
+    <string name="accessibility_service_label">豆包语音输入自动输入</string>
+    <string name="accessibility_service_description">可选功能，默认关闭。开启后，听写结果会尝试自动粘贴到当前聚焦的输入框；未开启、窗口已切换或无法粘贴时，自动复制到剪贴板并提示。</string>
+    <string name="toast_window_changed">窗口已切换，当前内容已复制到剪贴板</string>
+    <string name="toast_paste_failed">无法粘贴，当前内容已复制到剪贴板</string>
+    <string name="toast_copied">当前内容已复制到剪贴板</string>
+</resources>

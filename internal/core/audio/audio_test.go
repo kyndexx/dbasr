@@ -93,7 +93,16 @@ func TestDecodeMixToMono(t *testing.T) {
 		putFloat32(4, 0.1)
 		putFloat32(8, -0.5)
 		putFloat32(12, -0.1)
-		f := MixFormat{Channels: 2, FrameStride: 8, SampleStride: 4, BitsPerSample: 32, IsFloat: true}
+		f := MixFormat{
+			FormatTag:     WaveFormatTagIEEEFloat,
+			Channels:      2,
+			SampleRate:    48000,
+			BlockAlign:    8,
+			FrameStride:   8,
+			SampleStride:  4,
+			BitsPerSample: 32,
+			IsFloat:       true,
+		}
 		mono, err := DecodeMixToMono(raw, 2, f)
 		if err != nil {
 			t.Fatalf("decode: %v", err)
@@ -109,7 +118,7 @@ func TestDecodeMixToMono(t *testing.T) {
 		putU16(raw, 2, 0)      // R 0
 		putU16(raw, 4, 0)
 		putU16(raw, 6, 0x8000) // R -1
-		f := MixFormat{Channels: 2, FrameStride: 4, SampleStride: 2, BitsPerSample: 16}
+		f := PCM16MixFormat(16000, 2)
 		mono, err := DecodeMixToMono(raw, 2, f)
 		if err != nil {
 			t.Fatalf("decode: %v", err)
@@ -121,7 +130,16 @@ func TestDecodeMixToMono(t *testing.T) {
 		fraw := make([]byte, 8)
 		binary.LittleEndian.PutUint32(fraw[0:4], math.Float32bits(float32(math.NaN())))
 		binary.LittleEndian.PutUint32(fraw[4:8], math.Float32bits(0.5))
-		ff := MixFormat{Channels: 2, FrameStride: 8, SampleStride: 4, BitsPerSample: 32, IsFloat: true}
+		ff := MixFormat{
+			FormatTag:     WaveFormatTagIEEEFloat,
+			Channels:      2,
+			SampleRate:    48000,
+			BlockAlign:    8,
+			FrameStride:   8,
+			SampleStride:  4,
+			BitsPerSample: 32,
+			IsFloat:       true,
+		}
 		mono, err = DecodeMixToMono(fraw, 1, ff)
 		if err != nil || len(mono) != 1 || mono[0] != 0.25 {
 			t.Fatalf("NaN decode = %v, %v; want [0.25]", mono, err)
@@ -130,7 +148,15 @@ func TestDecodeMixToMono(t *testing.T) {
 
 	t.Run("int24 and errors", func(t *testing.T) {
 		raw := []byte{0x00, 0x00, 0x80} // -8388608
-		f := MixFormat{Channels: 1, FrameStride: 3, SampleStride: 3, BitsPerSample: 24}
+		f := MixFormat{
+			FormatTag:     WaveFormatTagPCM,
+			Channels:      1,
+			SampleRate:    16000,
+			BlockAlign:    3,
+			FrameStride:   3,
+			SampleStride:  3,
+			BitsPerSample: 24,
+		}
 		mono, err := DecodeMixToMono(raw, 1, f)
 		if err != nil || len(mono) != 1 || math.Abs(mono[0]+1.0) > 1e-6 {
 			t.Fatalf("int24 decode = %v, %v", mono, err)

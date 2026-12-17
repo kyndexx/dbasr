@@ -218,6 +218,71 @@ func TestDeliverForegroundChangedInsideSendNotInserted(t *testing.T) {
 	}
 }
 
+func TestInputResultConstantsFailSafe(t *testing.T) {
+	var zero InputResult
+	if zero != InputResultUnknown || InputResultUnknown != 0 {
+		t.Fatalf("zero InputResult = %v, want InputResultUnknown(0)", zero)
+	}
+	if InputInserted == InputResultUnknown || InputNotInserted == InputResultUnknown || InputInserted == InputNotInserted {
+		t.Fatalf("InputResult constants must be distinct and nonzero for success/failure: unknown=%d inserted=%d notInserted=%d",
+			InputResultUnknown, InputInserted, InputNotInserted)
+	}
+}
+
+func TestDeliverUnknownOrInvalidSendResultFailsSafe(t *testing.T) {
+	cases := []struct {
+		name       string
+		result     InputResult
+		sendReason string
+	}{
+		{"zero default", InputResultUnknown, ""},
+		{"zero with window reason", InputResultUnknown, InputFailWindowChanged},
+		{"invalid negative", InputResult(-1), InputFailWindowChanged},
+		{"invalid high", InputResult(42), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &deliveryRecorder{
+				foregroundHWND:  100,
+				sendResult:      tc.result,
+				sendReason:      tc.sendReason,
+				toastAvailable:  true,
+				toastShowResult: true,
+			}
+			plan := DeliverDictationResult("内容", nil, 100, r.ops())
+			if plan.Outcome != OutcomeCopiedToast || !plan.SkipScheduleHide || plan.OverlayStatus != "" {
+				t.Fatalf("plan = %+v, want copiedToast only", plan)
+			}
+			if r.eventString() != "lastResult,send,copy,hideOverlay,showToast" {
+				t.Fatalf("events = %q, want clipboard fallback", r.eventString())
+			}
+			if r.toastReason != InputFailPaste {
+				t.Fatalf("toast reason = %q, want %q", r.toastReason, InputFailPaste)
+			}
+		})
+	}
+}
+
+func TestDeliverExplicitNotInsertedPreservesReason(t *testing.T) {
+	r := &deliveryRecorder{
+		foregroundHWND:  100,
+		sendResult:      InputNotInserted,
+		sendReason:      InputFailWindowChanged,
+		toastAvailable:  true,
+		toastShowResult: true,
+	}
+	plan := DeliverDictationResult("内容", nil, 100, r.ops())
+	if plan.Outcome != OutcomeCopiedToast {
+		t.Fatalf("outcome = %v, want copiedToast", plan.Outcome)
+	}
+	if r.toastReason != InputFailWindowChanged {
+		t.Fatalf("toast reason = %q, want %q", r.toastReason, InputFailWindowChanged)
+	}
+	if r.eventString() != "lastResult,send,copy,hideOverlay,showToast" {
+		t.Fatalf("events = %q", r.eventString())
+	}
+}
+
 func TestDeliverCopyFailureNoCopiedToast(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -347,6 +412,116 @@ func TestDeliverToastShowFailureRestoresWarningOverlay(t *testing.T) {
 	if plan.OverlayStatus != "窗口已切换" || plan.OverlayText != "结果已复制到剪贴板" || plan.SkipScheduleHide {
 		t.Fatalf("fallback plan should re-show warning overlay: %+v", plan)
 	}
+}
+
+func TestDeliveryPlanHelpers(t *testing.T) {
+	if got := PlanForNoResult(errors.New("network")); got != (Plan{
+		Outcome:       OutcomeError,
+		OverlayStatus: "识别失败",
+		OverlayText:   "请检查网络后重试",
+		OverlayLevel:  OverlayError,
+		OverlayDelay:  DefaultOverlayDelay,
+	}) {
+		t.Fatalf("PlanForNoResult(error) = %+v", got)
+	}
+	if got := PlanForNoResult(nil); got != (Plan{
+		Outcome:       OutcomeNoSpeech,
+		OverlayStatus: "未识别到语音",
+		OverlayText:   "请靠近麦克风重试",
+		OverlayLevel:  OverlayWarning,
+		OverlayDelay:  DefaultOverlayDelay,
+	}) {
+		t.Fatalf("PlanForNoResult(nil) = %+v", got)
+	}
+
+	insertionCases := []struct {
+		name       string
+		target     TargetID
+		foreground TargetID
+		wantSend   bool
+		wantReason string
+	}{
+		{"zero target", 0, 100, false, ""},
+		{"matched foreground", 100, 100, true, ""},
+		{"foreground changed", 100, 200, false, InputFailWindowChanged},
+	}
+	for _, tc := range insertionCases {
+		t.Run("insertion/"+tc.name, func(t *testing.T) {
+			send, reason := DecideInsertion(tc.target, tc.foreground)
+			if send != tc.wantSend || reason != tc.wantReason {
+				t.Fatalf("DecideInsertion(%d,%d) = (%v,%q), want (%v,%q)",
+					tc.target, tc.foreground, send, reason, tc.wantSend, tc.wantReason)
+			}
+		})
+	}
+
+	if got := PlanForInserted("hi"); got != (Plan{
+		Outcome:       OutcomeInserted,
+		OverlayStatus: "已输入",
+		OverlayText:   "hi",
+		OverlayLevel:  OverlaySuccess,
+		OverlayDelay:  InsertedOverlayDelay,
+	}) {
+		t.Fatalf("PlanForInserted = %+v", got)
+	}
+
+	copiedCases := []struct {
+		reason         string
+		toastAvailable bool
+		wantTryToast   bool
+		wantStatus     string
+	}{
+		{InputFailWindowChanged, true, true, ""},
+		{InputFailPaste, true, true, ""},
+		{"", true, true, ""},
+		{InputFailWindowChanged, false, false, "窗口已切换"},
+		{InputFailPaste, false, false, "无法粘贴"},
+		{"", false, false, "已复制到剪贴板"},
+	}
+	for _, tc := range copiedCases {
+		t.Run("copied/"+tc.reason+"/"+boolName(tc.toastAvailable), func(t *testing.T) {
+			plan, tryToast := PlanForClipboardCopied(tc.reason, tc.toastAvailable)
+			if tryToast != tc.wantTryToast {
+				t.Fatalf("tryToast = %v, want %v", tryToast, tc.wantTryToast)
+			}
+			if tryToast {
+				if plan != (Plan{}) {
+					t.Fatalf("plan before toast = %+v, want zero", plan)
+				}
+				return
+			}
+			want := Plan{
+				Outcome:       OutcomeCopiedOverlayWarning,
+				OverlayStatus: tc.wantStatus,
+				OverlayText:   "结果已复制到剪贴板",
+				OverlayLevel:  OverlayWarning,
+				OverlayDelay:  DefaultOverlayDelay,
+			}
+			if plan != want {
+				t.Fatalf("plan = %+v, want %+v", plan, want)
+			}
+		})
+	}
+
+	if got := PlanForToastAttempt(true, InputFailPaste); got != (Plan{Outcome: OutcomeCopiedToast, SkipScheduleHide: true}) {
+		t.Fatalf("PlanForToastAttempt(true) = %+v", got)
+	}
+	if got := PlanForToastAttempt(false, InputFailPaste); got.Outcome != OutcomeCopiedOverlayWarning || got.OverlayStatus != "无法粘贴" {
+		t.Fatalf("PlanForToastAttempt(false) = %+v", got)
+	}
+	if got := PlanForCopyFailed(InputFailPaste); got.OverlayText != "请检查目标窗口权限" || got.OverlayLevel != OverlayError {
+		t.Fatalf("PlanForCopyFailed(paste) = %+v", got)
+	}
+	if got := PlanForCopyFailed(InputFailWindowChanged); got.OverlayText != "无法写入剪贴板" || got.OverlayLevel != OverlayError {
+		t.Fatalf("PlanForCopyFailed(window) = %+v", got)
+	}
+}
+
+func boolName(v bool) string {
+	if v {
+		return "toast"
+	}
+	return "no-toast"
 }
 
 func TestDeliverLastResultSetBeforeAnyOutcomeForNonEmpty(t *testing.T) {

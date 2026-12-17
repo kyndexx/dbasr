@@ -5,182 +5,24 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"online_asr_go/asr"
 	"online_asr_go/device"
 	"online_asr_go/internal/core/audio"
 	"online_asr_go/internal/core/delivery"
+	"online_asr_go/internal/core/engine"
+	"online_asr_go/internal/core/subtitle"
 	"online_asr_go/internal/platform/windows/mic"
 	"online_asr_go/internal/platform/windows/opus"
 	"online_asr_go/internal/platform/windows/store"
 	"online_asr_go/internal/platform/windows/tray"
-	"online_asr_go/sami"
 )
-
-const (
-	sampleRate    = 16000
-	channels      = 1
-	frameDuration = 20 // ms
-
-	maxHistoryFrames    = 1500 // 30 秒 @ 20ms，重连时用于补发
-	maxAutoRetries      = 3
-	replayFrameInterval = 5 * time.Millisecond
-)
-
-type audioFrame struct {
-	data []byte
-	ts   int64
-}
-
-// frameHistory 是当前会话的有界 Opus 帧环形缓冲。
-type frameHistory struct {
-	mu      sync.Mutex
-	buf     []audioFrame
-	head    int
-	nextSeq int64
-	notify  chan struct{}
-}
-
-func newFrameHistory() *frameHistory {
-	return &frameHistory{notify: make(chan struct{}, 1)}
-}
-
-func (h *frameHistory) add(data []byte, ts int64) (evicted bool) {
-	h.mu.Lock()
-	f := audioFrame{data: data, ts: ts}
-	if len(h.buf) < maxHistoryFrames {
-		h.buf = append(h.buf, f)
-	} else {
-		h.buf[h.head] = f
-		h.head = (h.head + 1) % maxHistoryFrames
-		evicted = true
-	}
-	h.nextSeq++
-	h.mu.Unlock()
-	select {
-	case h.notify <- struct{}{}:
-	default:
-	}
-	return evicted
-}
-
-func (h *frameHistory) bounds() (oldest, next int64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.nextSeq - int64(len(h.buf)), h.nextSeq
-}
-
-func (h *frameHistory) next() int64 {
-	_, n := h.bounds()
-	return n
-}
-
-func (h *frameHistory) oldest() int64 {
-	o, _ := h.bounds()
-	return o
-}
-
-func (h *frameHistory) get(seq int64) (audioFrame, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	oldest := h.nextSeq - int64(len(h.buf))
-	if len(h.buf) == 0 || seq < oldest || seq >= h.nextSeq {
-		return audioFrame{}, false
-	}
-	idx := int(seq - oldest)
-	return h.buf[(h.head+idx)%len(h.buf)], true
-}
-
-type session struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	captureCtx    context.Context
-	captureCancel context.CancelFunc
-
-	hist *frameHistory
-
-	captureDone chan struct{}
-	finishCh    chan struct{}
-	finishOnce  sync.Once
-
-	startedAt time.Time
-	stopAt    atomic.Int64
-
-	dropped       atomic.Uint64
-	captureFailed atomic.Bool
-}
-
-func (s *session) abort() {
-	s.cancel()
-	if s.captureCancel != nil {
-		s.captureCancel()
-	}
-}
-
-func (s *session) requestFinish() {
-	s.finishOnce.Do(func() { close(s.finishCh) })
-}
-
-func (s *session) finishRequested() bool {
-	select {
-	case <-s.finishCh:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *session) captureFinished() bool {
-	select {
-	case <-s.captureDone:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *session) stopTime() time.Time {
-	if ns := s.stopAt.Load(); ns != 0 {
-		return time.Unix(0, ns)
-	}
-	return time.Now()
-}
-
-type engineState int
-
-const (
-	stateIdle engineState = iota
-	stateStarting
-	stateRecording
-	stateCanceling
-	stateFinishing
-)
-
-type Engine struct {
-	creds  *device.DeviceCredentials
-	app    *tray.App
-	client *asr.Client
-
-	mu         sync.Mutex
-	state      engineState
-	sess       *session
-	targetHwnd uintptr
-	lastText   string
-	gen        uint64
-
-	subtitle subtitleManager
-}
 
 func setupLogging() func() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.Lshortfile)
@@ -221,7 +63,7 @@ func main() {
 	}
 	log.Printf("[INIT] DeviceID=%s", creds.DeviceID)
 
-	// 启动时应用已保存的麦克风选择（早于 Engine 创建及任何采集）。
+	// 启动时应用已保存的麦克风选择（早于 Runtime 创建及任何采集）。
 	if id, ok, err := store.LoadInputDeviceID(); err == nil && ok {
 		mic.SetPreferredDeviceID(id)
 	}
@@ -236,18 +78,34 @@ func main() {
 	cfg.DeviceModel = "Redmi Note 7"
 	cfg.OSVersion = "9"
 
-	eng := &Engine{
-		creds:  creds,
-		app:    app,
-		client: asr.NewClient(cfg),
+	// 平台桥接层负责注册设备/准备凭证并创建作为 Runtime 所有物的 ASR 客户端。
+	client := asr.NewClient(cfg)
+	eng, err := newWindowsRuntime(app, client)
+	if err != nil {
+		client.Close()
+		log.Printf("[INIT] engine init failed: %v", err)
+		tray.ShowMessage("豆包语音输入", "初始化失败：\n"+err.Error(), true)
+		return
 	}
-	defer eng.client.Close()
-	app.OnStart(eng.onStart)
-	app.OnStop(eng.onStop)
-	app.OnSubtitleToggle(eng.onSubtitleToggle)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := eng.Close(ctx); err != nil {
+			log.Printf("[MAIN] engine close: %v", err)
+		}
+	}()
+	app.OnStart(func(target uintptr) {
+		_ = eng.StartDictation(delivery.TargetID(target))
+	})
+	app.OnStop(func() {
+		_ = eng.StopDictation()
+	})
+	app.OnSubtitleToggle(func() {
+		_ = eng.ToggleSubtitle()
+	})
 
 	// 首次启动后台预热连接，不阻塞 UI/热键
-	eng.prewarm()
+	_ = eng.Prewarm()
 
 	log.Printf("[READY] 豆包语音输入 - 按热键开始/停止录音")
 	if err := app.Run(); err != nil {
@@ -324,647 +182,172 @@ func loadOrRegister() (*device.DeviceCredentials, error) {
 	return c, nil
 }
 
-func (eng *Engine) prewarm() {
-	if eng.client == nil {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		eng.client.Warmup(ctx)
-	}()
+// ---- Windows platform adapters for internal/core/engine ----
+
+type windowsDictationCapture struct{}
+
+func (windowsDictationCapture) CaptureRecord(ctx context.Context, sampleRate, channels, frameDurationMs int, onFrame func([]byte) error) error {
+	return mic.CaptureRecord(ctx, sampleRate, channels, frameDurationMs, onFrame)
 }
 
-func (eng *Engine) onStart(target uintptr) {
-	eng.mu.Lock()
-	if eng.state != stateIdle || eng.subtitle.isBusy() {
-		eng.mu.Unlock()
-		eng.app.ResetRecording()
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	captureCtx, captureCancel := context.WithCancel(context.Background())
-	s := &session{
-		ctx:           ctx,
-		cancel:        cancel,
-		captureCtx:    captureCtx,
-		captureCancel: captureCancel,
-		hist:          newFrameHistory(),
-		captureDone:   make(chan struct{}),
-		finishCh:      make(chan struct{}),
-		startedAt:     time.Now(),
-	}
-	eng.state = stateStarting
-	eng.sess = s
-	eng.targetHwnd = target
-	eng.lastText = ""
-	eng.gen++
-	gen := eng.gen
-	// 热键按下立即显示悬浮窗，随后采集与建连并行
-	eng.app.ShowOverlayAt("正在准备…", "请稍候…", tray.OverlayPreparing, target)
-	eng.mu.Unlock()
-	log.Printf("[START] targetHwnd=%d gen=%d", target, gen)
-	go eng.startSession(s)
+// windowsDeliveryBackend holds the Win32/tray side effects used by
+// windowsDeliveryPort so tests can inject fakes without touching real
+// clipboard/input/foreground state.
+type windowsDeliveryBackend struct {
+	foreground    func() uintptr
+	send          func(text string, target uintptr) (delivery.InputResult, string)
+	copyClipboard func(text string) error
 }
 
-func (eng *Engine) onStop() {
-	eng.mu.Lock()
-	switch eng.state {
-	case stateStarting:
-		eng.state = stateCanceling
-		if eng.sess != nil {
-			eng.sess.abort()
-		}
-		eng.mu.Unlock()
-		log.Printf("[STOP] canceling startup")
-	case stateRecording:
-		eng.state = stateFinishing
-		s := eng.sess
-		text := eng.lastText
-		if text == "" {
-			text = "正在处理语音…"
-		}
-		eng.app.UpdateOverlay("识别中…", text, tray.OverlayWorking)
-		if s != nil {
-			s.stopAt.Store(time.Now().UnixNano())
-			s.captureCancel()
-			s.requestFinish()
-		}
-		eng.mu.Unlock()
-		eng.app.SetOverlayAudioLevel(0)
-		log.Printf("[STOP] Ending ASR...")
-	default:
-		eng.mu.Unlock()
-	}
+var defaultWindowsDeliveryBackend = windowsDeliveryBackend{
+	foreground:    tray.GetForegroundWindow,
+	send:          tray.SendTextToTarget,
+	copyClipboard: tray.CopyToClipboard,
 }
 
-func (eng *Engine) startSession(s *session) {
-	enc, err := opus.NewOpusEncoder(sampleRate, channels, frameDuration)
-	if err != nil {
-		s.abort()
-		close(s.captureDone)
-		eng.failStart(s, "初始化失败", "音频编码不可用", false, err)
-		return
-	}
-	if s.captureCtx.Err() != nil {
-		enc.Close()
-		close(s.captureDone)
-		eng.failStart(s, "已取消", "", true, nil)
-		return
-	}
-
-	// 先启动采集，把建连/重连期间的语音缓存下来，避免吞掉开头
-	go eng.captureLoop(s, enc)
-	eng.runSession(s)
+// windowsDeliveryPort executes engine delivery commands synchronously using
+// the existing Windows tray input/clipboard helpers.
+type windowsDeliveryPort struct {
+	backend *windowsDeliveryBackend
 }
 
-// pcmLevel 从 16-bit 单声道 PCM 计算 0..1 电平（带增益，无额外分配）。
-func pcmLevel(pcm []byte) float64 {
-	n := len(pcm) &^ 1
-	if n == 0 {
-		return 0
+func (p windowsDeliveryPort) resolveBackend() windowsDeliveryBackend {
+	if p.backend != nil {
+		return *p.backend
 	}
-	var sum float64
-	for i := 0; i < n; i += 2 {
-		v := int16(uint16(pcm[i]) | uint16(pcm[i+1])<<8)
-		x := float64(v) / 32768.0
-		sum += x * x
-	}
-	rms := math.Sqrt(sum / float64(n/2))
-	level := rms * 4.0
-	if level > 1 {
-		level = 1
-	}
-	return level
+	return defaultWindowsDeliveryBackend
 }
 
-func (eng *Engine) captureLoop(s *session, enc audio.FrameEncoder) {
-	defer func() {
-		enc.Close()
-		close(s.captureDone)
-		eng.app.SetOverlayAudioLevel(0)
-	}()
-
-	startMs := time.Now().UnixMilli()
-	var frameIdx int64
-	var level float64
-	err := mic.CaptureRecord(s.captureCtx, sampleRate, channels, frameDuration, func(pcm []byte) error {
-		select {
-		case <-s.captureCtx.Done():
-			return context.Canceled
+func (p windowsDeliveryPort) Execute(ctx context.Context, cmd engine.DeliveryCommand) (engine.DeliveryResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return engine.DeliveryResponse{}, err
+	}
+	resp := engine.DeliveryResponse{ID: cmd.ID}
+	backend := p.resolveBackend()
+	switch cmd.Kind {
+	case engine.DeliveryCommandForeground:
+		resp.Foreground = delivery.TargetID(backend.foreground())
+	case engine.DeliveryCommandSend:
+		res, reason := backend.send(cmd.Text, uintptr(cmd.Target))
+		switch res {
+		case delivery.InputInserted:
+			resp.InputResult = delivery.InputInserted
+		case delivery.InputNotInserted:
+			resp.InputResult = delivery.InputNotInserted
+			resp.Reason = reason
 		default:
+			// Fail-safe: unknown/zero/invalid results must never look inserted.
+			resp.InputResult = delivery.InputNotInserted
+			resp.Reason = delivery.InputFailPaste
 		}
-		raw := pcmLevel(pcm)
-		if raw > level {
-			level = level*0.35 + raw*0.65
-		} else {
-			level = level*0.8 + raw*0.2
+	case engine.DeliveryCommandCopyClipboard:
+		if err := backend.copyClipboard(cmd.Text); err != nil {
+			return resp, err
 		}
-		eng.app.SetOverlayAudioLevel(level)
+	default:
+		return resp, fmt.Errorf("engine: unknown delivery command kind %d", cmd.Kind)
+	}
+	return resp, nil
+}
 
-		opusData, encErr := enc.Encode(pcm)
-		if encErr != nil {
-			return nil // skip bad frame
-		}
-		ts := startMs + frameIdx*int64(frameDuration)
-		frameIdx++
-		if s.hist.add(opusData, ts) {
-			s.dropped.Add(1)
-		}
-		return nil
+func newWindowsRuntime(app *tray.App, client *asr.Client) (*engine.Runtime, error) {
+	return engine.NewRuntime(engine.Options{
+		Client: client,
+		UI:     &trayUI{app: app},
+		NewEncoder: func(sampleRate, channels, frameDurationMs int) (audio.FrameEncoder, error) {
+			return opus.NewOpusEncoder(sampleRate, channels, frameDurationMs)
+		},
+		DictationCapture:        windowsDictationCapture{},
+		SubtitleCapture:         windowsSubtitleCapture{},
+		Delivery:                windowsDeliveryPort{},
+		LoadSubtitleConfig:      store.LoadSubtitleConfig,
+		LoadSubtitleAudioConfig: store.LoadSubtitleAudioConfig,
+		NewTranslateClient: func() subtitle.TranslatorClient {
+			return subtitleNewTranslateClient()
+		},
 	})
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		log.Printf("[MIC] capture error: %v", err)
-		s.captureFailed.Store(true)
-		eng.app.SetOverlayStatus("麦克风异常", tray.OverlayError)
-	}
-	log.Printf("[MIC] capture stopped frames=%d dropped=%d", frameIdx, s.dropped.Load())
 }
 
-func sleepCtx(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func retryBackoff(attempt int) time.Duration {
-	switch attempt {
-	case 1:
-		return 200 * time.Millisecond
-	case 2:
-		return 500 * time.Millisecond
-	default:
-		return time.Second
-	}
-}
-
-func tryClientResult(client *asr.Client) (asr.ASRResult, bool) {
-	select {
-	case r, ok := <-client.Results():
-		if !ok {
-			return asr.ASRResult{}, false
-		}
-		return r, true
-	default:
-		return asr.ASRResult{}, false
-	}
-}
-
-func (eng *Engine) sessionStage(s *session) engineState {
-	eng.mu.Lock()
-	defer eng.mu.Unlock()
-	if eng.sess != s {
-		return stateIdle
-	}
-	return eng.state
-}
-
-func (eng *Engine) markReady(s *session) bool {
-	eng.mu.Lock()
-	if eng.sess != s || eng.state != stateStarting {
-		eng.mu.Unlock()
-		return false
-	}
-	eng.state = stateRecording
-	eng.app.UpdateOverlay("录音中", "请开始说话…", tray.OverlayRecording)
-	eng.app.SetOverlayFinishable(true)
-	eng.mu.Unlock()
-	log.Printf("[LATENCY] hotkey->SessionReady=%dms", time.Since(s.startedAt).Milliseconds())
-	log.Printf("[OVERLAY] Shown")
-	return true
-}
-
-func (eng *Engine) showReconnectStatus(s *session) {
-	eng.mu.Lock()
-	st := eng.state
-	active := eng.sess == s
-	eng.mu.Unlock()
-	if !active {
-		return
-	}
-	switch st {
-	case stateStarting:
-		eng.app.SetOverlayStatus("网络波动，正在重连…", tray.OverlayPreparing)
-	case stateRecording:
-		eng.app.SetOverlayStatus("网络波动，正在重连…", tray.OverlayRecording)
-	case stateFinishing:
-		eng.app.SetOverlayStatus("网络波动，正在重连…", tray.OverlayWorking)
-	}
-}
-
-func (eng *Engine) showReconnectedStatus(s *session) {
-	eng.mu.Lock()
-	st := eng.state
-	active := eng.sess == s
-	failed := s.captureFailed.Load()
-	eng.mu.Unlock()
-	if !active {
-		return
-	}
-	switch st {
-	case stateRecording:
-		if failed {
-			eng.app.SetOverlayStatus("麦克风异常", tray.OverlayError)
-		} else {
-			eng.app.SetOverlayStatus("录音中", tray.OverlayRecording)
-		}
-	case stateFinishing:
-		eng.app.SetOverlayStatus("识别中…", tray.OverlayWorking)
-	}
-}
-
-func (eng *Engine) handleResult(s *session, r asr.ASRResult) bool {
-	switch r.Type {
-	case asr.RespInterimResult, asr.RespFinalResult:
-		if r.Text == "" {
-			return false
-		}
-		eng.mu.Lock()
-		if eng.sess == s {
-			eng.lastText = r.Text
-		}
-		eng.mu.Unlock()
-		eng.app.SetOverlayText(r.Text)
-	case asr.RespError:
-		log.Printf("[ERR] %s", r.Error)
-		return true
-	}
-	return false
-}
-
-type connState struct {
-	cursor         int64
-	firstOnConn    bool
-	connectedSince time.Time
-	gotResult      bool
-	replayUntil    int64
-	replaying      bool
-	lastErr        error
-}
-
-type connExit int
-
-const (
-	exitFinish connExit = iota
-	exitReconnect
-	exitAbort
+var (
+	_ engine.DictationCapturePort = windowsDictationCapture{}
+	_ engine.UI                   = (*trayUI)(nil)
+	_ engine.DeliveryPort         = windowsDeliveryPort{}
 )
 
-func (eng *Engine) connectedLoop(s *session, cs *connState) connExit {
-	var blockedSince time.Time
-	for {
-		if s.ctx.Err() != nil {
-			cs.lastErr = s.ctx.Err()
-			return exitAbort
-		}
-
-		// 发送可用的历史/实时帧
-		for {
-			oldest, next := s.hist.bounds()
-			if cs.cursor < oldest {
-				cs.cursor = oldest
-			}
-			if cs.cursor >= next {
-				break
-			}
-			f, ok := s.hist.get(cs.cursor)
-			if !ok {
-				cs.cursor = s.hist.oldest()
-				continue
-			}
-			state := sami.FrameStateMiddle
-			if cs.firstOnConn {
-				state = sami.FrameStateFirst
-				cs.firstOnConn = false
-			}
-			if err := eng.client.SendOpusFrame(f.data, state, f.ts); err != nil {
-				if errors.Is(err, asr.ErrSendQueueFull) {
-					if blockedSince.IsZero() {
-						blockedSince = time.Now()
-					}
-					if time.Since(blockedSince) > 6*time.Second {
-						cs.lastErr = fmt.Errorf("send queue stalled: %w", err)
-						return exitReconnect
-					}
-					if r, ok := tryClientResult(eng.client); ok {
-						if r.Type == asr.RespInterimResult || r.Type == asr.RespFinalResult {
-							if r.Text != "" {
-								cs.gotResult = true
-							}
-						}
-						if eng.handleResult(s, r) {
-							cs.lastErr = errors.New(r.Error)
-							return exitReconnect
-						}
-					}
-					if !sleepCtx(s.ctx, 2*time.Millisecond) {
-						cs.lastErr = s.ctx.Err()
-						return exitAbort
-					}
-					continue
-				}
-				if s.ctx.Err() == nil {
-					log.Printf("[SEND] error: %v", err)
-				}
-				cs.lastErr = err
-				return exitReconnect
-			}
-			blockedSince = time.Time{}
-			cs.cursor++
-
-			if r, ok := tryClientResult(eng.client); ok {
-				if r.Type == asr.RespInterimResult || r.Type == asr.RespFinalResult {
-					if r.Text != "" {
-						cs.gotResult = true
-					}
-				}
-				if eng.handleResult(s, r) {
-					cs.lastErr = errors.New(r.Error)
-					return exitReconnect
-				}
-			}
-
-			if cs.replaying {
-				if cs.cursor >= cs.replayUntil {
-					cs.replaying = false
-				} else if !sleepCtx(s.ctx, replayFrameInterval) {
-					cs.lastErr = s.ctx.Err()
-					return exitAbort
-				}
-			}
-		}
-
-		// 停止且采集已结束、历史帧已全部补发完毕 -> 进入 FinishSession
-		if s.finishRequested() && s.captureFinished() && cs.cursor >= s.hist.next() {
-			// 先消费掉已到达的结果/错误，避免连接在 FinishSession 前已失效却被漏检
-			for {
-				r, ok := tryClientResult(eng.client)
-				if !ok {
-					break
-				}
-				if r.Type == asr.RespInterimResult || r.Type == asr.RespFinalResult {
-					if r.Text != "" {
-						cs.gotResult = true
-					}
-				}
-				if eng.handleResult(s, r) {
-					cs.lastErr = errors.New(r.Error)
-					return exitReconnect
-				}
-			}
-			return exitFinish
-		}
-
-		var captureCh <-chan struct{}
-		if !s.captureFinished() {
-			captureCh = s.captureDone
-		}
-		var finishCh <-chan struct{}
-		if !s.finishRequested() {
-			finishCh = s.finishCh
-		}
-
-		select {
-		case <-s.ctx.Done():
-			cs.lastErr = s.ctx.Err()
-			return exitAbort
-		case <-finishCh:
-			// 用户已松键，循环顶部会继续排空已采集帧
-		case <-captureCh:
-			// 采集结束（正常停止或麦克风错误），循环顶部检查 finish
-		case <-s.hist.notify:
-		case r, ok := <-eng.client.Results():
-			if !ok {
-				cs.lastErr = errors.New("results channel closed")
-				return exitReconnect
-			}
-			if r.Type == asr.RespInterimResult || r.Type == asr.RespFinalResult {
-				if r.Text != "" {
-					cs.gotResult = true
-				}
-			}
-			if eng.handleResult(s, r) {
-				cs.lastErr = errors.New(r.Error)
-				return exitReconnect
-			}
-		}
-	}
+type trayUI struct {
+	app *tray.App
 }
 
-func (eng *Engine) retryOrExhaust(s *session, everReady bool, retries *int, lastErr error) bool {
-	stage := eng.sessionStage(s)
-	if stage == stateCanceling || s.ctx.Err() != nil {
-		eng.failStart(s, "已取消", "", true, lastErr)
-		return false
-	}
-	if *retries >= maxAutoRetries {
-		eng.handleFailureExhausted(s, everReady, lastErr)
-		return false
-	}
-	*retries++
-	eng.showReconnectStatus(s)
-	backoff := retryBackoff(*retries)
-	log.Printf("[RETRY] attempt %d/%d in %dms: %v", *retries, maxAutoRetries, backoff.Milliseconds(), lastErr)
-	if !sleepCtx(s.ctx, backoff) {
-		if !everReady {
-			eng.failStart(s, "已取消", "", true, s.ctx.Err())
-		} else {
-			eng.handleFailureExhausted(s, everReady, s.ctx.Err())
-		}
-		return false
-	}
-	return true
+func (u *trayUI) ShowOverlayAt(status, text string, level engine.OverlayLevel, target delivery.TargetID) {
+	u.app.ShowOverlayAt(status, text, trayOverlayLevel(level), uintptr(target))
 }
 
-func (eng *Engine) handleFailureExhausted(s *session, everReady bool, lastErr error) {
-	if !everReady {
-		eng.failStart(s, "连接失败", "无法连接语音服务，请重试", false, lastErr)
-		return
-	}
-	log.Printf("[RETRY] giving up after %d retries: %v", maxAutoRetries, lastErr)
-	if s.stopAt.Load() == 0 {
-		s.stopAt.Store(time.Now().UnixNano())
-	}
-	s.captureCancel()
-	if s.captureDone != nil {
-		<-s.captureDone
-	}
-	eng.completeSession(s, "", lastErr)
+func (u *trayUI) UpdateOverlay(status, text string, level engine.OverlayLevel) {
+	u.app.UpdateOverlay(status, text, trayOverlayLevel(level))
 }
 
-func (eng *Engine) runSession(s *session) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("[PANIC] runSession: %v", r)
-			eng.app.SetOverlayAudioLevel(0)
-			s.abort()
-			if s.captureDone != nil {
-				select {
-				case <-s.captureDone:
-				case <-time.After(500 * time.Millisecond):
-				}
-			}
-			eng.mu.Lock()
-			if eng.sess == s {
-				eng.sess = nil
-				eng.state = stateIdle
-			}
-			eng.app.ResetRecording()
-			eng.app.HideOverlay()
-			eng.mu.Unlock()
-			eng.prewarm()
-		}
-	}()
-
-	retries := 0
-	everReady := false
-	var lastErr error
-	for {
-		if s.ctx.Err() != nil {
-			if !everReady {
-				eng.failStart(s, "已取消", "", true, s.ctx.Err())
-			} else {
-				eng.completeSession(s, "", s.ctx.Err())
-			}
-			return
-		}
-		if eng.sessionStage(s) == stateCanceling {
-			eng.failStart(s, "已取消", "", true, nil)
-			return
-		}
-
-		connectStart := time.Now()
-		if err := eng.client.StartSession(s.ctx); err != nil {
-			if s.ctx.Err() != nil || eng.sessionStage(s) == stateCanceling {
-				eng.failStart(s, "已取消", "", true, err)
-				return
-			}
-			lastErr = err
-			log.Printf("[CONN] StartSession failed: %v", err)
-			if !eng.retryOrExhaust(s, everReady, &retries, lastErr) {
-				return
-			}
-			continue
-		}
-
-		if !everReady {
-			if s.captureFailed.Load() {
-				eng.client.Reset()
-				s.abort()
-				eng.failStart(s, "麦克风不可用", "请检查麦克风设备和权限", false, nil)
-				return
-			}
-			if !eng.markReady(s) {
-				eng.client.Reset()
-				s.abort()
-				eng.failStart(s, "已取消", "", true, nil)
-				return
-			}
-			everReady = true
-		} else {
-			eng.showReconnectedStatus(s)
-			log.Printf("[CONN] Reconnected in %dms", time.Since(connectStart).Milliseconds())
-		}
-
-		oldest, next := s.hist.bounds()
-		cs := &connState{
-			cursor:         oldest,
-			firstOnConn:    true,
-			connectedSince: time.Now(),
-			replayUntil:    next,
-			replaying:      oldest < next,
-		}
-		log.Printf("[CONN] Session ready, pendingFrames=%d", next-oldest)
-
-		exit := eng.connectedLoop(s, cs)
-		switch exit {
-		case exitFinish:
-			stopAt := s.stopTime()
-			log.Printf("[LATENCY] stop->FinishSession=%dms", time.Since(stopAt).Milliseconds())
-			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			finishStart := time.Now()
-			res, err := eng.client.FinishSession(ctx)
-			cancel()
-			if err != nil {
-				log.Printf("[FINISH] error: %v", err)
-			}
-			if err != nil && res == "" && s.ctx.Err() == nil {
-				// 收尾阶段连接失效：重连、补发历史音频后再 FinishSession
-				lastErr = err
-				if eng.retryOrExhaust(s, everReady, &retries, lastErr) {
-					continue
-				}
-				return
-			}
-			log.Printf("[LATENCY] stop->FinishSessionDone=%dms (finish=%dms)",
-				time.Since(stopAt).Milliseconds(), time.Since(finishStart).Milliseconds())
-			eng.completeSession(s, res, err)
-			return
-
-		case exitAbort:
-			if !everReady {
-				eng.failStart(s, "已取消", "", true, cs.lastErr)
-			} else {
-				s.captureCancel()
-				if s.captureDone != nil {
-					<-s.captureDone
-				}
-				eng.completeSession(s, "", cs.lastErr)
-			}
-			return
-
-		case exitReconnect:
-			lastErr = cs.lastErr
-			if lastErr == nil {
-				lastErr = errors.New("connection lost")
-			}
-			if cs.gotResult || time.Since(cs.connectedSince) >= 5*time.Second {
-				retries = 0
-			}
-			log.Printf("[CONN] Session connection lost: %v", lastErr)
-			if !eng.retryOrExhaust(s, everReady, &retries, lastErr) {
-				return
-			}
-		}
-	}
+func (u *trayUI) SetOverlayStatus(status string, level engine.OverlayLevel) {
+	u.app.SetOverlayStatus(status, trayOverlayLevel(level))
 }
 
-func (eng *Engine) failStart(s *session, status, detail string, canceled bool, cause error) {
-	if cause != nil {
-		log.Printf("[ERR] %s: %v", status, cause)
-	}
-	canceled = canceled || errors.Is(cause, context.Canceled) || s.ctx.Err() != nil
-	eng.app.SetOverlayAudioLevel(0)
-	s.abort()
-	if s.captureDone != nil {
-		<-s.captureDone
-	}
+func (u *trayUI) SetOverlayText(text string) {
+	u.app.SetOverlayText(text)
+}
 
-	eng.mu.Lock()
-	if eng.sess == s {
-		eng.sess = nil
-		eng.state = stateIdle
-	}
-	gen := eng.gen
-	if canceled {
-		eng.app.HideOverlay()
-	} else {
-		eng.app.UpdateOverlay(status, detail, tray.OverlayError)
-	}
-	eng.app.ResetRecording()
-	eng.mu.Unlock()
-	if !canceled {
-		eng.scheduleHide(gen, 2600*time.Millisecond)
-	}
-	eng.prewarm()
+func (u *trayUI) SetOverlayAudioLevel(level float64) {
+	u.app.SetOverlayAudioLevel(level)
+}
+
+func (u *trayUI) SetOverlayFinishable(finishable bool) {
+	u.app.SetOverlayFinishable(finishable)
+}
+
+func (u *trayUI) HideOverlay() {
+	u.app.HideOverlay()
+}
+
+func (u *trayUI) ResetRecording() {
+	u.app.ResetRecording()
+}
+
+func (u *trayUI) SetLastResult(text string) {
+	u.app.SetLastResult(text)
+}
+
+func (u *trayUI) ToastAvailable() bool {
+	return u.app.ToastAvailable()
+}
+
+func (u *trayUI) ShowClipboardToast(reason string, anchor delivery.TargetID) bool {
+	return u.app.ShowClipboardToast(reason, uintptr(anchor))
+}
+
+func (u *trayUI) ShowSubtitleOverlay(status, text string, level engine.OverlayLevel) {
+	u.app.ShowSubtitleOverlay(status, text, trayOverlayLevel(level))
+}
+
+func (u *trayUI) UpdateSubtitleOverlay(status, text string, level engine.OverlayLevel) {
+	u.app.UpdateSubtitleOverlay(status, text, trayOverlayLevel(level))
+}
+
+func (u *trayUI) SetSubtitleStatus(status string, level engine.OverlayLevel) {
+	u.app.SetSubtitleStatus(status, trayOverlayLevel(level))
+}
+
+func (u *trayUI) SetSubtitleText(text string) {
+	u.app.SetSubtitleText(text)
+}
+
+func (u *trayUI) SetSubtitleFullText(text string) {
+	u.app.SetSubtitleFullText(text)
+}
+
+func (u *trayUI) HideSubtitleOverlay() {
+	u.app.HideSubtitleOverlay()
+}
+
+func (u *trayUI) SetSubtitleActive(active bool) {
+	u.app.SetSubtitleActive(active)
 }
 
 func deliveryOverlayLevel(level delivery.OverlayLevel) tray.OverlayLevel {
@@ -980,82 +363,21 @@ func deliveryOverlayLevel(level delivery.OverlayLevel) tray.OverlayLevel {
 	}
 }
 
-func (eng *Engine) completeSession(s *session, res string, err error) {
-	eng.mu.Lock()
-	if eng.sess != s {
-		eng.mu.Unlock()
-		return
+func trayOverlayLevel(level engine.OverlayLevel) tray.OverlayLevel {
+	switch level {
+	case engine.OverlayPreparing:
+		return tray.OverlayPreparing
+	case engine.OverlayRecording:
+		return tray.OverlayRecording
+	case engine.OverlayWorking:
+		return tray.OverlayWorking
+	case engine.OverlaySuccess:
+		return deliveryOverlayLevel(delivery.OverlaySuccess)
+	case engine.OverlayWarning:
+		return deliveryOverlayLevel(delivery.OverlayWarning)
+	case engine.OverlayError:
+		return deliveryOverlayLevel(delivery.OverlayError)
+	default:
+		return tray.OverlayPreparing
 	}
-	if eng.state == stateRecording {
-		eng.state = stateFinishing
-	}
-	text := eng.lastText
-	target := eng.targetHwnd
-	eng.mu.Unlock()
-
-	// 确保采集已停止、电平归零
-	s.cancel()
-	if s.captureCancel != nil {
-		s.captureCancel()
-	}
-	if s.captureDone != nil {
-		<-s.captureDone
-	}
-	eng.app.SetOverlayAudioLevel(0)
-
-	if res != "" {
-		log.Printf("[FINISH] result %d chars", len([]rune(res)))
-	}
-	result := res
-	if result == "" {
-		result = text
-	}
-	stopAt := s.stopTime()
-
-	plan := delivery.DeliverDictationResult(result, err, delivery.TargetID(target), delivery.Ops{
-		Foreground: func() delivery.TargetID {
-			return delivery.TargetID(tray.GetForegroundWindow())
-		},
-		Send: func(text string, target delivery.TargetID) (delivery.InputResult, string) {
-			return tray.SendTextToTarget(text, uintptr(target))
-		},
-		CopyClipboard:  tray.CopyToClipboard,
-		SetLastResult:  eng.app.SetLastResult,
-		ToastAvailable: eng.app.ToastAvailable,
-		HideOverlay:    eng.app.HideOverlay,
-		ShowClipboardToast: func(reason string, anchor delivery.TargetID) bool {
-			return eng.app.ShowClipboardToast(reason, uintptr(anchor))
-		},
-	})
-	if plan.OverlayStatus != "" {
-		eng.app.UpdateOverlay(plan.OverlayStatus, plan.OverlayText, deliveryOverlayLevel(plan.OverlayLevel))
-	}
-	log.Printf("[LATENCY] stop->SendText done=%dms", time.Since(stopAt).Milliseconds())
-
-	// 在回到 idle 之前清理旧连接，避免与紧接着的新会话竞争
-	eng.client.Reset()
-	eng.mu.Lock()
-	if eng.sess == s {
-		eng.sess = nil
-		eng.state = stateIdle
-	}
-	gen := eng.gen
-	eng.app.ResetRecording()
-	eng.mu.Unlock()
-	if !plan.SkipScheduleHide {
-		eng.scheduleHide(gen, plan.OverlayDelay)
-	}
-	eng.prewarm()
-}
-
-func (eng *Engine) scheduleHide(gen uint64, delay time.Duration) {
-	go func() {
-		time.Sleep(delay)
-		eng.mu.Lock()
-		if eng.state == stateIdle && eng.gen == gen && !eng.subtitle.isBusy() {
-			eng.app.HideOverlay()
-			eng.app.SetOverlayAudioLevel(0)
-		}
-		eng.mu.Unlock()
-	}()
 }

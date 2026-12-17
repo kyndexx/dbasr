@@ -24,3 +24,6 @@ reg.json
 # Temp
 *.py
 *.zip
+
+# Local minimal Android toolchain/build cache (not committed)
+.android-dev/

@@ -12,10 +12,11 @@ This project is a Go 1.24 module (`online_asr_go`) with no external build depend
 ├── device/               # Portable device registration and token retrieval
 ├── internal/
 │   ├── core/             # Portable pure-Go core (no Windows/CGO imports)
-│   │   ├── audio/        # WAVE format parsing, downmix, resampling, PCM frame encoding, FrameEncoder interface
+│   │   ├── engine/       # Portable dictation/subtitle state machines, lifecycle, async delivery protocol, UI/capture ports
+│   │   ├── audio/        # WAVE format parsing, downmix, resampling, PCM frame encoding, FrameConverter, FrameEncoder interface
 │   │   ├── config/       # Subtitle/FloatingBall/SubtitleAudio config models, defaults, normalization, parsing
 │   │   ├── subtitle/     # Sentence split/format, merge/provisional tails, translation scheduler/cache, soft wrap, rotation/silence policies
-│   │   └── delivery/     # Dictation delivery decisions + Ops/Plan (input/clipboard/toast fallback)
+│   │   └── delivery/     # Dictation delivery decisions + Plan helpers (input/clipboard/toast fallback)
 │   └── platform/
 │       └── windows/      # Windows-only packages, all files //go:build windows
 │           ├── mic/      # Win32 waveIn mic + WASAPI system/process loopback capture, device/session enumeration
@@ -23,16 +24,21 @@ This project is a Go 1.24 module (`online_asr_go`) with no external build depend
 │           ├── opus/     # OpusEncoder adapter implementing core/audio.FrameEncoder
 │           ├── store/    # Registry persistence: credentials/hotkey/autostart/audio/subtitle/floating-ball config
 │           └── tray/     # Windows UI (translucent overlay, subtitle, waveform, floating ball, toast, settings, pickers, icons, clipboard)
+├── android/
+│   ├── app/              # Pure Java Android app (settings, overlays, services, Accessibility, audio capture, notifications)
+│   └── bridge/           # Go JNI bridge libdoubaoime.so (all .go files //go:build android && cgo; static libopus)
+├── scripts/
+│   └── android/          # Reproducible local minimal SDK/NDK/libopus bootstrap + smoke/app APK build scripts
 ├── cmd/
-│   ├── tray/             # Windows GUI entrypoint (dictation + live subtitle modes), //go:build windows
-│   │   ├── main.go       # Dictation state machine / retry / preconnect / delivery adapter
-│   │   ├── subtitle.go   # Live subtitle loop, rotation, reconnect, bounded tail orchestration
+│   ├── tray/             # Windows GUI entrypoint/adapters over internal/core/engine, //go:build windows
+│   │   ├── main.go       # Logging/credential bootstrap + Windows UI/capture/opus/delivery adapters
+│   │   ├── subtitle.go   # Windows subtitle capture adapter + translate client factory
 │   │   └── rsrc.syso     # Exe icon/version/manifest resources
 │   └── ...               # Dev tools under cmd/ (see below)
-├── ARCHITECTURE.md       # Layering, dependency rules, Android migration plan
+├── ARCHITECTURE.md       # Layering, dependency rules, JNI contract, Android implementation plan
 ├── go.mod / go.sum
 ├── build.bat             # Windows build script (single GUI exe)
-└── doubaoime.exe         # Prebuilt binary (tracked in git)
+└── doubaoime.exe         # Prebuilt Windows binary (tracked in git)
 ```
 
 Auxiliary development commands live under `cmd/` (`asr_client`, `decode_frames`, `mictest`, `pcm_test`, `register`, `transcribe`). `mictest` and `transcribe` are Windows-tagged because they use Windows capture/embedded Opus; the others are portable.
@@ -53,6 +59,10 @@ go vet ./...
 
 # Portable core/protocol cross-compile check (Linux; must stay clean)
 $env:GOOS = "linux"; go build ./asr ./sami ./translate ./device ./internal/core/...; Remove-Item Env:GOOS
+
+# Android APK (local .android-dev toolchain; reusable scripts, no system installs)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/android/bootstrap.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/android/build-app.ps1
 ```
 
 All commands assume you are working from the repository root. Windows-only packages under `internal/platform/windows/`, `cmd/tray`, `cmd/mictest`, and `cmd/transcribe` carry `//go:build windows`; portable packages (`asr`, `sami`, `translate`, `device`, `internal/core/...`) must build on Linux/Android without Windows APIs or CGO.
@@ -77,17 +87,31 @@ Tests exist for `asr`, `device`, `sami`, `translate`, `internal/core/{audio,conf
 - Registry tests in `internal/platform/windows/store` must use temporary subkeys/variables and clean up; never touch real user config.
 - Run with `go test ./...`, plus the portable `GOOS=linux go build ./asr ./sami ./translate ./device ./internal/core/...` check when sharing code.
 
-## Multi-Agent Workflow & Review Rules
+## Three-Role Development Workflow (Leader / Developer / Reviewer)
 
-This repository is developed by an orchestrating agent that splits work across parallel subagents and reviews/integrates the result:
+This repository uses a fixed three-role workflow for all code and behavior changes: **Leader**（main agent）, **Developer**（开发代理）, and **Reviewer**（测试与审核代理）. Agents are assigned by role rather than by a fixed headcount: there may be multiple Developer agents (e.g. parallel disjoint workstreams) and/or multiple Reviewer agents (e.g. independent architecture and test reviewers), and new agents may be created or existing ones reused as the task requires. Never merge the Developer and Reviewer roles in the same agent for the same change, and never let a Developer self-approve. Keep file ownership disjoint and share the brief/context with whatever agents are created.
 
-1. **Research first when behavior is unknown.** For upstream protocol/interface questions, use a read-only research subagent (outside-repo probes allowed) before writing implementation code. Record confirmed facts vs. speculation.
-2. **Disjoint file ownership per subagent.** Define exact file/directory boundaries in each brief so parallel agents never edit the same file. Shared interfaces/APIs must be specified in the brief (function names, signatures, defaults) so agents can code against the contract; transient compile failures before all pieces land are acceptable and resolved by the orchestrator.
-3. **Implement + self-test in each subagent.** Subagents must run focused `go build`/`go test`, avoid touching unrelated packages, and leave no temporary files inside the repository.
-4. **Orchestrator reviews and integrates.** The orchestrator inspects diffs, verifies API wiring between agents, runs `gofmt -w .`, `go build ./...`, `go test ./...`, the portable Linux cross-compile check, rebuilds the single GUI `doubaoime.exe`, and commits/pushes with a concise conventional message.
-5. **Real end-to-end verification, not just compile.** Run the built exe from a fresh directory with only the exe, test hotkeys/subtitle/mic/registry behavior, capture overlay screenshots when UI changes, and confirm zero runtime files are generated. Use `DOUBAOIME_DEBUG=1` (log at `%TEMP%\doubaoime-debug.log`) for diagnostics.
-6. **Clean up every temporary artifact.** All test harnesses, WAVs, screenshots, unpacked files, downloaded APKs and scripts live outside the repo (e.g. `%TEMP%\opencode\...`) and must be deleted before finishing. Remove repo leftovers such as `*.log`, `reg.json`, `config.json`, `_tmp_*.wav`, `doubaoime.exe~`; restore or delete temporary registry test values/keys (`HKCU\Software\DoubaoIME`, Run key test values). Leave `git status` clean except intended changes.
-7. **Runtime zero-file contract.** The app must remain a single self-contained exe: no `config.json`/`reg.json`/log/`opus.dll` generated at runtime; credentials and settings live in `HKCU\Software\DoubaoIME`; embedded `opus.dll` is loaded from memory; logging is discarded unless `DOUBAOIME_DEBUG=1` (then only `%TEMP%\doubaoime-debug.log`).
+### Roles
+
+- **Leader（主代理 / 总控）**: owns global plan, architecture decisions, task decomposition, interface contracts and file-ownership boundaries, acceptance criteria, and product trade-offs; dispatches work to Developer/Reviewer; triages review findings and resolves disagreements; inspects and integrates changes; runs final verification, rebuilds tracked binaries, cleans up, owns all git commit/push operations, and reports to the user. The Leader may make small doc/coordination/config edits (e.g. `AGENTS.md`, planning docs, `.gitignore`), but implementation changes are assigned to Developer.
+- **Developer Agent（开发代理）**: implements only the assigned file scope and contract, runs focused build/test/vet, self-reviews the diff, and reports changed files, exact commands/results, and remaining risks. Must not run git write commands (including but not limited to add/commit/push/reset/checkout/restore/stash/clean/tag), must not edit files outside its brief or overwrite unrelated user work, and must leave no temporary files in the repository.
+- **Reviewer Agent（测试与审核代理）**: independent reviewer/tester; "read-only" means it does not edit repository files or run git write commands. It may run builds/tests, create temporary verification artifacts outside the repo (cleaned up afterwards), and on a development emulator may install/uninstall test APKs, grant/revoke permissions, and temporarily set/clear accessibility services as long as it restores emulator state afterwards. It must never touch real user config (`HKCU\Software\DoubaoIME`, real app SharedPreferences) except temporary test keys designed for cleanup. Reviews plans for non-trivial/new-platform/risky changes before implementation, and after implementation reviews diff, contracts, build tags/portable boundaries, tests, edge cases, permissions/security, docs, and runs independent build/test/portable cross-compile/real E2E checks where applicable. Reports severity-tagged findings (`Blocker` / `Major` / `Minor` / `Nit`) with file:line evidence, reproduction, recommended fix, confirmed vs. unverified limits, and an explicit verdict (`pass`, `pass-with-fixes`, `reject`).
+
+### Standard Delivery Flow
+
+1. **Plan.** Leader writes a brief with requirements, exact file ownership, shared interfaces/contracts, and acceptance criteria. For architectural, new-platform, or risky changes, Reviewer performs a read-only plan review before coding; Leader resolves Blockers/Majors or records accepted risks.
+2. **Research when behavior is unknown.** For upstream protocol, OS/API, or third-party interface questions, use the Reviewer or a separate read-only research subagent (outside-repo probes allowed) before implementation. Record confirmed facts vs. speculation.
+3. **Implement + self-test.** Developer implements in its assigned scope, runs focused `go build`/`go test`/`go vet` or platform-specific checks, self-reviews, and reports evidence. Parallel Developers must have disjoint file ownership; shared APIs must be fixed in the brief; transient compile failures before integration are acceptable only when planned by Leader.
+4. **Independent review & test.** Leader sends the brief, Developer report, and changed-file list to Reviewer. Reviewer inspects the diff and runs independent verification (builds, tests, portable Linux cross-build, Android/Windows checks, and real E2E smoke as applicable) and returns findings with verdict. Leader verifies the Reviewer's evidence rather than accepting a summary blindly.
+5. **Fix loop.** Leader triages each finding (accept with reason, reject with reason, or ask the user for product decisions). Confirmed fixes go back to Developer; Reviewer re-reviews until `pass` or remaining issues are explicitly accepted by Leader/user. Any change re-opens verification of the affected checks.
+6. **Leader integration & release.** Leader inspects final diff and API wiring, runs `gofmt -l .`, `go build ./...`, `go test -count=1 ./...`, portable Linux cross-build checks (`GOOS=linux go build ./...` and the explicit shared-package command), and `go vet ./...` (compare against the known baseline of 11 pre-existing `possible misuse of unsafe.Pointer` warnings in Windows mic/tray code; no new warnings allowed), rebuilds the single GUI `doubaoime.exe` when Windows behavior/packaging is affected, performs real end-to-end verification in a fresh temp directory, verifies the runtime zero-file contract/registry cleanup, removes temp artifacts, updates docs, and commits/pushes with a concise conventional message. No commit/push before Reviewer sign-off unless the user explicitly overrides.
+
+### Quality Gates (apply to every change)
+
+- **Real end-to-end verification, not just compile.** Run the built exe from a fresh directory with only the exe when Windows behavior/UI changes, test hotkeys/subtitle/mic/registry behavior, capture overlay screenshots when UI changes, and confirm zero runtime files are generated. Use `DOUBAOIME_DEBUG=1` (log at `%TEMP%\doubaoime-debug.log`) for diagnostics. For Android changes, verify on the MuMu emulator (and arm64 device when available), including permission/FGS/MediaProjection/overlay flows.
+- **Clean up every temporary artifact.** All test harnesses, WAVs, screenshots, unpacked files, downloaded APKs and scripts live outside tracked repo paths (e.g. `%TEMP%\opencode\...` or gitignored `.android-dev/`) and must be deleted when temporary. Remove repo leftovers such as `*.log`, `reg.json`, `config.json`, `_tmp_*.wav`, `doubaoime.exe~`, generated APKs/build dirs; restore or delete temporary registry test values/keys (`HKCU\Software\DoubaoIME`, Run key test values) and emulator test apps/accessibility settings. Leave `git status` clean except intended tracked changes.
+- **Runtime zero-file contract (Windows).** The Windows app must remain a single self-contained exe: no `config.json`/`reg.json`/log/`opus.dll` generated at runtime; credentials and settings live in `HKCU\Software\DoubaoIME`; embedded `opus.dll` is loaded from memory; logging is discarded unless `DOUBAOIME_DEBUG=1` (then only `%TEMP%\doubaoime-debug.log`).
+- **Android build/runtime gates.** Local Android toolchain and caches live under gitignored `.android-dev/` (deleteable); no system-directory installs, PATH/registry/env writes (`setx`, `go env -w`), Android Studio, Gradle, Kotlin, AndroidX, or new emulator images. Tracked scripts under `scripts/android/` must make the raw SDK/NDK/libopus/JNI/APK pipeline reproducible; reuse existing host JDK, CMake, and MuMu adb only as explicitly documented. Verify both ABIs' `.so` ELF `PT_LOAD` 16KB alignment, uncompressed Stored `.so` entries, and `zipalign -c -P 16`; clean generated spike APKs/build dirs and restore emulator test state when done. Android credentials/settings belong in app-private SharedPreferences and tokens must never be logged. Any Android 13+ notification-permission, Android 14+ FGS ordering, Android 15+ MediaProjection auto-stop, or arm64 runtime behavior not covered on the API 32 MuMu emulator must be recorded as an unverified risk or verified on a newer/real device before claiming support.
 
 ### Known Upstream ASR Facts
 
