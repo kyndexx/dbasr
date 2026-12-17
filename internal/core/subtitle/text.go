@@ -142,11 +142,7 @@ func subtitleEndsSentencePunct(s string) bool {
 		return false
 	}
 	r, _ := utf8.DecodeLastRuneInString(s)
-	switch r {
-	case '.', '!', '?', '。', '！', '？', '…':
-		return true
-	}
-	return false
+	return isSubtitleSentencePunct(r)
 }
 
 // stripNormalizedPrefix 去掉 streaming 开头与 target 相同的归一化前缀，
@@ -357,15 +353,6 @@ func mergeSegmentTextNormalized(prev, next string) string {
 // prev 后缀与 next 前缀的重叠并去掉重复部分。按 rune 比较，避免切坏 UTF-8；
 // 精确重叠失败时回退到归一化重叠匹配（覆盖大小写/空白/标点差异的回放）。
 func MergeSegmentText(prev, next string) string {
-	if prev == "" {
-		return next
-	}
-	if next == "" {
-		return prev
-	}
-	if n, off := overlapSuffixPrefix(prev, next); n > 0 {
-		return prev + next[off:]
-	}
 	return mergeSegmentTextNormalized(prev, next)
 }
 

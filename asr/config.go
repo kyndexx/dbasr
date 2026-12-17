@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+
+	"online_asr_go/device"
 )
 
 type Config struct {
@@ -41,6 +43,30 @@ func DefaultConfig() *Config {
 		ConnectTimeout:    10,
 		RecvTimeout:       10,
 	}
+}
+
+// ConfigWithProfile returns a default config with the device/client profile
+// fields replaced.
+func ConfigWithProfile(appName, brand, model, osVersion string) *Config {
+	cfg := DefaultConfig()
+	cfg.AppName = appName
+	cfg.DeviceBrand = brand
+	cfg.DeviceModel = model
+	cfg.OSVersion = osVersion
+	return cfg
+}
+
+// ConfigForCredentials builds the Windows tray ASR client config from stored
+// device credentials, applying the official client profile and fixed app key.
+func ConfigForCredentials(creds *device.DeviceCredentials) *Config {
+	cfg := ConfigWithProfile("com.miui.notes", "xiaomi", "Redmi Note 7", "9")
+	if creds != nil {
+		cfg.DeviceID = creds.DeviceID
+		cfg.InstallID = creds.InstallID
+		cfg.Token = creds.Token
+	}
+	cfg.Token = device.NormalizeToken(cfg.Token)
+	return cfg
 }
 
 func (c *Config) WsURL() string {

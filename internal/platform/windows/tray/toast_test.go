@@ -14,9 +14,9 @@ func TestToastLayoutAcrossDPIs(t *testing.T) {
 		if lay.dpi != dpi {
 			t.Fatalf("dpi %d: layout dpi = %d", dpi, lay.dpi)
 		}
-		wantShadow := toastScale(dpi, toastShadowLogical)
-		wantCardW := toastScale(dpi, toastCardWidthLogical)
-		wantCardH := toastScale(dpi, toastCardHeightLogical)
+		wantShadow := scaleDPI(dpi, toastShadowLogical)
+		wantCardW := scaleDPI(dpi, toastCardWidthLogical)
+		wantCardH := scaleDPI(dpi, toastCardHeightLogical)
 		if lay.shadowPad != wantShadow || lay.cardW != wantCardW || lay.cardH != wantCardH {
 			t.Fatalf("dpi %d: unexpected card metrics %+v", dpi, lay)
 		}

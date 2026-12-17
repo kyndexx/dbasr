@@ -69,14 +69,7 @@ func main() {
 	}
 
 	app := tray.NewApp()
-	cfg := asr.DefaultConfig()
-	cfg.DeviceID = creds.DeviceID
-	cfg.InstallID = creds.InstallID
-	cfg.Token = creds.Token
-	cfg.AppName = "com.miui.notes"
-	cfg.DeviceBrand = "xiaomi"
-	cfg.DeviceModel = "Redmi Note 7"
-	cfg.OSVersion = "9"
+	cfg := asr.ConfigForCredentials(creds)
 
 	// 平台桥接层负责注册设备/准备凭证并创建作为 Runtime 所有物的 ASR 客户端。
 	client := asr.NewClient(cfg)
@@ -138,9 +131,7 @@ func loadCredentialsFile(path string) (*device.DeviceCredentials, error) {
 	if c.DeviceID == "" {
 		return nil, nil
 	}
-	if c.Token != device.ASRAppKey {
-		c.Token = device.ASRAppKey
-	}
+	device.NormalizeCredentials(&c)
 	return &c, nil
 }
 

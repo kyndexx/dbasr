@@ -512,25 +512,6 @@ func SaveSubtitleAudioConfig(cfg config.SubtitleAudioConfig) error {
 	}
 }
 
-// LoadSubtitleAudioSource 兼容旧调用：读取 source 与 deviceID。
-// 对 mic 返回设备 ID；对 system/process 返回 config.DefaultInputDeviceID。新代码应使用 LoadSubtitleAudioConfig。
-func LoadSubtitleAudioSource() (source string, deviceID uint32, err error) {
-	cfg, err := LoadSubtitleAudioConfig()
-	if err != nil {
-		return config.AudioSourceSystem, config.DefaultInputDeviceID, err
-	}
-	return cfg.Source, cfg.DeviceID, nil
-}
-
-// SaveSubtitleAudioSource 兼容旧调用：只支持 system/mic，非法 source 归一为 system。
-func SaveSubtitleAudioSource(source string, deviceID uint32) error {
-	cfg := config.SubtitleAudioConfig{
-		Source:   config.NormalizeAudioSource(source),
-		DeviceID: deviceID,
-	}
-	return SaveSubtitleAudioConfig(cfg)
-}
-
 func deleteInputDeviceID() error {
 	subKey, err := syscall.UTF16PtrFromString(registrySubKey)
 	if err != nil {

@@ -19,14 +19,7 @@ const (
 	finishButtonMaskKind = 6
 )
 
-type trackMouseEventData struct {
-	CbSize      uint32
-	DwFlags     uint32
-	HwndTrack   uintptr
-	DwHoverTime uint32
-}
-
-// finishButtonState 仅 UI 线程访问；按钮拥有独立的分层表面缓存，不与主悬浮窗共享 layerDC/layerPix。
+// finishButtonState 仅 UI 线程访问；按钮拥有独立的分层表面缓存，不与主悬浮窗共享图层表面。
 type finishButtonState struct {
 	hovered   bool
 	pressed   bool
@@ -36,12 +29,7 @@ type finishButtonState struct {
 	warned    bool
 
 	x, y, w, h int32
-	dc         uintptr
-	bmp        uintptr
-	oldBmp     uintptr
-	bits       unsafe.Pointer
-	dcW, dcH   int32
-	pix        []byte
+	surface    layeredSurface
 }
 
 func (a *App) ensureOverlayFinishButtonWindow() {
@@ -90,76 +78,12 @@ func (a *App) hideFinishButtonUI() {
 
 func (a *App) cleanupFinishButtonUI() {
 	a.hideFinishButtonUI()
-	a.releaseFinishButtonSurface()
+	a.finishBtn.surface.release()
 	if a.overBtnHwnd != 0 {
 		procDestroyWindow.Call(a.overBtnHwnd)
 		a.overBtnHwnd = 0
 	}
 	a.finishBtn = finishButtonState{}
-}
-
-func (a *App) releaseFinishButtonSurface() {
-	f := &a.finishBtn
-	if f.dc != 0 {
-		if f.oldBmp != 0 {
-			procSelectObject.Call(f.dc, f.oldBmp)
-			f.oldBmp = 0
-		}
-		if f.bmp != 0 {
-			procDeleteObject.Call(f.bmp)
-			f.bmp = 0
-		}
-		procDeleteDC.Call(f.dc)
-		f.dc = 0
-	} else if f.bmp != 0 {
-		procDeleteObject.Call(f.bmp)
-		f.bmp = 0
-	}
-	f.bits = nil
-	f.dcW = 0
-	f.dcH = 0
-	f.pix = nil
-}
-
-func (a *App) ensureFinishButtonSurface(w, h int32) bool {
-	if w <= 0 || h <= 0 {
-		return false
-	}
-	f := &a.finishBtn
-	if f.dc != 0 && f.bmp != 0 && f.bits != nil && f.dcW == w && f.dcH == h {
-		return true
-	}
-	a.releaseFinishButtonSurface()
-
-	dc, _, _ := procCreateCompatibleDC.Call(0)
-	if dc == 0 {
-		return false
-	}
-	var bmi BITMAPINFO
-	bmi.Header.BiSize = uint32(unsafe.Sizeof(BITMAPINFOHEADER{}))
-	bmi.Header.BiWidth = w
-	bmi.Header.BiHeight = -h
-	bmi.Header.BiPlanes = 1
-	bmi.Header.BiBitCount = 32
-	bmi.Header.BiCompression = BI_RGB
-	var bits unsafe.Pointer
-	bmp, _, _ := procCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	if bmp == 0 || bits == nil {
-		if bmp != 0 {
-			procDeleteObject.Call(bmp)
-		}
-		procDeleteDC.Call(dc)
-		return false
-	}
-	old, _, _ := procSelectObject.Call(dc, bmp)
-	f.dc = dc
-	f.bmp = bmp
-	f.oldBmp = old
-	f.bits = bits
-	f.dcW = w
-	f.dcH = h
-	f.pix = make([]byte, int(w)*int(h)*4)
-	return true
 }
 
 // syncFinishButtonWindow 在每次主悬浮窗更新/DPI 变化后同步按钮的显隐、位置与置顶顺序。
@@ -187,9 +111,9 @@ func (a *App) syncFinishButtonWindow() {
 	y := a.overY + btn.Top
 
 	f := &a.finishBtn
-	geomChanged := !f.shown || f.x != x || f.y != y || f.w != w || f.h != h || f.dc == 0 || f.dcW != w || f.dcH != h
+	geomChanged := !f.shown || f.x != x || f.y != y || f.w != w || f.h != h || f.surface.dc == 0 || f.surface.w != w || f.surface.h != h
 	if geomChanged {
-		if !a.ensureFinishButtonSurface(w, h) {
+		if !f.surface.ensure(w, h) {
 			a.hideFinishButtonUI()
 			return
 		}
@@ -210,12 +134,8 @@ func (a *App) renderFinishButton() {
 	if a.overBtnHwnd == 0 || f.w <= 0 || f.h <= 0 {
 		return
 	}
-	if !a.ensureFinishButtonSurface(f.w, f.h) {
+	if !f.surface.ensure(f.w, f.h) {
 		return
-	}
-	need := int(f.w) * int(f.h) * 4
-	if len(f.pix) != need {
-		f.pix = make([]byte, need)
 	}
 	var text *textMask
 	if a.hwndBtnFont != 0 {
@@ -229,36 +149,11 @@ func (a *App) renderFinishButton() {
 	if u <= 0 {
 		u = 1
 	}
-	compositeFinishButton(f.pix, int(f.w), int(f.h), u, hovered, pressed, text)
-	dst := unsafe.Slice((*byte)(f.bits), need)
-	copy(dst, f.pix)
+	compositeFinishButton(f.surface.pix, int(f.w), int(f.h), u, hovered, pressed, text)
+	f.surface.blit()
 
-	hdcScreen, _, _ := procGetDC.Call(0)
-	if hdcScreen == 0 {
-		return
-	}
-	size := SIZE{Cx: f.w, Cy: f.h}
-	srcPt := POINT{X: 0, Y: 0}
-	dstPt := POINT{X: f.x, Y: f.y}
-	blend := BLENDFUNCTION{
-		BlendOp:             AC_SRC_OVER,
-		BlendFlags:          0,
-		SourceConstantAlpha: 255,
-		AlphaFormat:         AC_SRC_ALPHA,
-	}
-	r, _, callErr := procUpdateLayeredWindow.Call(
-		a.overBtnHwnd,
-		hdcScreen,
-		uintptr(unsafe.Pointer(&dstPt)),
-		uintptr(unsafe.Pointer(&size)),
-		f.dc,
-		uintptr(unsafe.Pointer(&srcPt)),
-		0,
-		uintptr(unsafe.Pointer(&blend)),
-		ULW_ALPHA,
-	)
-	procReleaseDC.Call(0, hdcScreen)
-	if r == 0 && !f.warned {
+	attempted, ok, callErr := f.surface.upload(a.overBtnHwnd, f.x, f.y, 255, 0)
+	if attempted && !ok && !f.warned {
 		f.warned = true
 		log.Printf("[OVERLAY] finish button UpdateLayeredWindow failed: %v", callErr)
 	}
@@ -345,12 +240,6 @@ func compositeFinishButton(pix []byte, w, h int, u float64, hovered, pressed boo
 	}
 }
 
-func finishButtonClientPoint(lParam uintptr) (int32, int32) {
-	x := int32(int16(uint16(lParam & 0xffff)))
-	y := int32(int16(uint16((lParam >> 16) & 0xffff)))
-	return x, y
-}
-
 func finishButtonPointInside(x, y, w, h int32) bool {
 	return w > 0 && h > 0 && x >= 0 && y >= 0 && x < w && y < h
 }
@@ -383,7 +272,7 @@ func (a *App) overlayFinishButtonWndProc(hwnd uintptr, msg uint32, wParam, lPara
 			return 1
 		}
 	case WM_MOUSEMOVE:
-		x, y := finishButtonClientPoint(lParam)
+		x, y := pointFromLParam(lParam)
 		inside := finishButtonPointInside(x, y, a.finishBtn.w, a.finishBtn.h)
 		a.setFinishButtonHover(hwnd, inside, true)
 		return 0
@@ -392,7 +281,7 @@ func (a *App) overlayFinishButtonWndProc(hwnd uintptr, msg uint32, wParam, lPara
 		a.setFinishButtonHover(hwnd, false, false)
 		return 0
 	case WM_LBUTTONDOWN:
-		x, y := finishButtonClientPoint(lParam)
+		x, y := pointFromLParam(lParam)
 		if !finishButtonPointInside(x, y, a.finishBtn.w, a.finishBtn.h) {
 			return 0
 		}
@@ -405,7 +294,7 @@ func (a *App) overlayFinishButtonWndProc(hwnd uintptr, msg uint32, wParam, lPara
 		}
 		return 0
 	case WM_LBUTTONUP:
-		x, y := finishButtonClientPoint(lParam)
+		x, y := pointFromLParam(lParam)
 		inside := finishButtonPointInside(x, y, a.finishBtn.w, a.finishBtn.h)
 		wasPressed := a.finishBtn.pressed
 		a.finishBtn.pressed = false

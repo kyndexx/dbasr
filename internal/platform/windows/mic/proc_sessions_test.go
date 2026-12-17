@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestResolveProcessRoot(t *testing.T) {
+func TestProcessPathResolverRootInfo(t *testing.T) {
 	chrome := `C:\Program Files\Google\Chrome\Application\chrome.exe`
 	helper := `C:\Apps\helper.exe`
 	nodes := map[uint32]procNode{
@@ -19,33 +19,57 @@ func TestResolveProcessRoot(t *testing.T) {
 		51356: {PID: 51356, PPID: 3004, Exe: "helper.exe", Path: helper},
 		100:   {PID: 100, PPID: 0, Exe: "powershell.exe", Path: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`},
 	}
-	if got := resolveProcessRoot(15829, nodes); got != 45532 {
-		t.Fatalf("chrome root = %d, want 45532", got)
+	resolver := newProcessPathResolver(nodes)
+	// Seed the resolver path cache so the test does not depend on real processes.
+	resolver.cache[45532] = chrome
+	resolver.cache[15828] = chrome
+	resolver.cache[15829] = `C:\Program Files\Google\Chrome\Application\CHROME.EXE`
+	resolver.cache[3004] = helper
+	resolver.cache[51356] = helper
+	resolver.cache[1] = `C:\Windows\explorer.exe`
+	resolver.cache[100] = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+
+	if root, path, name := resolver.rootInfo(15829); root != 45532 || path != chrome || name != "chrome.exe" {
+		t.Fatalf("chrome rootInfo = (%d, %q, %q), want (45532, %q, chrome.exe)", root, path, name, chrome)
 	}
-	if got := resolveProcessRoot(51356, nodes); got != 3004 {
-		t.Fatalf("helper root = %d, want 3004", got)
+	if root, path, name := resolver.rootInfo(51356); root != 3004 || path != helper || name != "helper.exe" {
+		t.Fatalf("helper rootInfo = (%d, %q, %q), want (3004, %q, helper.exe)", root, path, name, helper)
 	}
-	if got := resolveProcessRoot(99999, nodes); got != 99999 {
-		t.Fatalf("unknown pid root = %d, want itself", got)
+	resolver.cache[99999] = `C:\Apps\ghost.exe`
+	if root, path, name := resolver.rootInfo(99999); root != 99999 || path != `C:\Apps\ghost.exe` || name != "ghost.exe" {
+		t.Fatalf("unknown pid rootInfo = (%d, %q, %q), want cached path", root, path, name)
+	}
+	if root, path, name := resolver.rootInfo(88888); root != 88888 || path != "" || name != "PID 88888" {
+		t.Fatalf("missing pid rootInfo = (%d, %q, %q)", root, path, name)
+	}
+	if info := resolver.audioProcessInfo(15829, audioSessionStateActive); info.RootPID != 45532 || info.ExePath != chrome || info.Name != "chrome.exe" || !info.Active {
+		t.Fatalf("audioProcessInfo = %+v", info)
 	}
 
-	// same basename fallback when full path unavailable; different parent exe breaks chain.
+	// Same basename fallback when full paths are unavailable; different parent exe breaks chain.
 	fallbackNodes := map[uint32]procNode{
 		10: {PID: 10, PPID: 20, Exe: "player.exe"},
 		20: {PID: 20, PPID: 30, Exe: "PLAYER.EXE"},
 		30: {PID: 30, PPID: 0, Exe: "explorer.exe"},
 	}
-	if got := resolveProcessRoot(10, fallbackNodes); got != 20 {
-		t.Fatalf("fallback exe-name root = %d, want 20", got)
+	fallback := newProcessPathResolver(fallbackNodes)
+	fallback.cache[10] = ""
+	fallback.cache[20] = ""
+	fallback.cache[30] = ""
+	if root, path, name := fallback.rootInfo(10); root != 20 || path != "" || name != "PLAYER.EXE" {
+		t.Fatalf("fallback exe-name rootInfo = (%d, %q, %q), want root 20", root, path, name)
 	}
 
-	// cycle guard: A<->B same exe must terminate deterministically.
+	// Cycle guard: A<->B same exe must terminate deterministically.
 	cycle := map[uint32]procNode{
 		1: {PID: 1, PPID: 2, Exe: "a.exe"},
 		2: {PID: 2, PPID: 1, Exe: "a.exe"},
 	}
-	if got := resolveProcessRoot(1, cycle); got != 1 && got != 2 {
-		t.Fatalf("cycle root = %d, want 1 or 2", got)
+	cycleResolver := newProcessPathResolver(cycle)
+	cycleResolver.cache[1] = ""
+	cycleResolver.cache[2] = ""
+	if root, _, _ := cycleResolver.rootInfo(1); root != 1 && root != 2 {
+		t.Fatalf("cycle root = %d, want 1 or 2", root)
 	}
 }
 

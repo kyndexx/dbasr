@@ -36,23 +36,12 @@ type floatingBallLayout struct {
 	hitRadius float64
 }
 
-func normalizeFloatingBallDPI(dpi int) int {
-	if dpi < 96 {
-		return 96
-	}
-	return dpi
-}
-
 func floatingBallLogicalPx(lay floatingBallLayout, v int32) int32 {
-	u := lay.unit
-	if u <= 0 {
-		u = 1
-	}
-	return int32(float64(v)*u + 0.5)
+	return scaleUnit(lay.unit, v)
 }
 
 func floatingBallLayoutFor(dpi int) floatingBallLayout {
-	dpi = normalizeFloatingBallDPI(dpi)
+	dpi = normalizeDPI(dpi)
 	u := float64(dpi) / 96.0
 	size := int32(float64(floatingBallDiameterLogical)*u + 0.5)
 	if size < 16 {
@@ -146,11 +135,7 @@ func toastPositionAvoidingBall(work RECT, lay toastLayout, marginLogical int32, 
 	if !floatingBallRectsOverlap(toastVisualRect(x, y, lay), ball) {
 		return x, y
 	}
-	u := lay.unit
-	if u <= 0 {
-		u = 1
-	}
-	gap := int32(float64(floatingBallToastGapLogical)*u + 0.5)
+	gap := scaleUnit(lay.unit, floatingBallToastGapLogical)
 
 	// 把整个 Toast 窗口（含阴影外扩）底边放到悬浮球顶边上方 gap 处。
 	yAbove := ball.Top - gap - lay.winH

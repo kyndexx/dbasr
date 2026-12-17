@@ -251,9 +251,7 @@ func LoadCredentials() (*device.DeviceCredentials, bool, error) {
 			*f.dst = v
 		}
 	}
-	if c.Token != device.ASRAppKey {
-		c.Token = device.ASRAppKey
-	}
+	device.NormalizeCredentials(c)
 	return c, true, nil
 }
 
@@ -264,9 +262,7 @@ func SaveCredentials(c *device.DeviceCredentials) error {
 		return errors.New("store: nil credentials")
 	}
 	creds := *c
-	if creds.Token != device.ASRAppKey {
-		creds.Token = device.ASRAppKey
-	}
+	device.NormalizeCredentials(&creds)
 
 	hKey, err := createKey()
 	if err != nil {
@@ -369,9 +365,7 @@ func migrateLegacyCredentials() (*device.DeviceCredentials, bool, error) {
 		if err := json.Unmarshal(data, &c); err != nil || c.DeviceID == "" {
 			continue
 		}
-		if c.Token != device.ASRAppKey {
-			c.Token = device.ASRAppKey
-		}
+		device.NormalizeCredentials(&c)
 		// Best effort: the legacy file stays in place, so a failed save will
 		// simply be retried on the next start.
 		_ = SaveCredentials(&c)

@@ -3,7 +3,6 @@
 package tray
 
 import (
-	"fmt"
 	"log"
 	"math"
 	"strings"
@@ -257,6 +256,12 @@ type cachedMask struct {
 	shadow *textMask
 }
 
+type smallMaskKey struct {
+	kind int
+	maxW int32
+	text string
+}
+
 // 细粒度磨砂颗粒（固定伪随机纹理），让半透明底板更有玻璃磨砂质感并消除色带。
 var glassNoise = func() [64 * 64]float64 {
 	var t [64 * 64]float64
@@ -455,10 +460,6 @@ func (a *App) measureLineHeightFor(font uintptr) int32 {
 	return r.Bottom - r.Top
 }
 
-func (a *App) measureLineHeight() int32 {
-	return a.measureLineHeightFor(a.hwndFont)
-}
-
 func createUIFont(height int32, weight, charset uintptr, face *uint16) uintptr {
 	f, _, _ := procCreateFontW.Call(
 		uintptr(height), 0, 0, 0, weight, 0, 0, 0,
@@ -504,7 +505,6 @@ func (a *App) clearOverlayCaches() {
 	a.mainMask = nil
 	a.mainShadow = nil
 	a.smallMasks = nil
-	a.scrollMetricsValid = false
 }
 
 // —— 文字 mask 生成与缓存 ——
@@ -817,20 +817,21 @@ func (a *App) getSmallMask(kind int, font uintptr, text string, shadow bool, max
 	if text == "" || font == 0 {
 		return nil
 	}
-	if maxW > 0 {
-		text = a.fitSingleLine(font, text, maxW)
-	}
-	key := fmt.Sprintf("%d|%d|%s", kind, maxW, text)
+	key := smallMaskKey{kind: kind, maxW: maxW, text: text}
 	if a.smallMasks == nil {
-		a.smallMasks = make(map[string]*cachedMask)
+		a.smallMasks = make(map[smallMaskKey]*cachedMask)
 	}
 	if c, ok := a.smallMasks[key]; ok {
 		return c
 	}
 	if len(a.smallMasks) >= 96 {
-		a.smallMasks = make(map[string]*cachedMask)
+		a.smallMasks = make(map[smallMaskKey]*cachedMask)
 	}
-	m := a.renderTextMask(font, text, 0, DT_LEFT|DT_SINGLELINE|DT_NOPREFIX)
+	fitted := text
+	if maxW > 0 {
+		fitted = a.fitSingleLine(font, text, maxW)
+	}
+	m := a.renderTextMask(font, fitted, 0, DT_LEFT|DT_SINGLELINE|DT_NOPREFIX)
 	c := &cachedMask{mask: m}
 	if m != nil && shadow {
 		c.shadow = makeShadowMask(m, 1, 1)
@@ -1115,7 +1116,7 @@ func drawSegment(pix []byte, winW, winH int, x1, y1, x2, y2, halfThick, cr, cg, 
 	}
 }
 
-func (a *App) drawStatusGlyph(pix []byte, winW, winH int, cx, cy, u float64, level OverlayLevel, c colorF) {
+func drawStatusGlyph(pix []byte, winW, winH int, cx, cy, u float64, level OverlayLevel, c colorF) {
 	drawCircle(pix, winW, winH, cx, cy, 8.6*u, c.r, c.g, c.b, 0.13)
 	switch level {
 	case OverlaySuccess:
@@ -1337,9 +1338,9 @@ func (a *App) compositeOverlay(pix []byte, lay overlayLayout, st OverlayState) {
 		}
 	} else if st.Subtitle {
 		// 字幕模式其余状态保持极简状态点，避免过多图标干扰正文。
-		a.drawStatusGlyph(pix, winW, winH, indCX, cyMid, u, OverlayPreparing, accent)
+		drawStatusGlyph(pix, winW, winH, indCX, cyMid, u, OverlayPreparing, accent)
 	} else {
-		a.drawStatusGlyph(pix, winW, winH, indCX, cyMid, u, st.Level, accent)
+		drawStatusGlyph(pix, winW, winH, indCX, cyMid, u, st.Level, accent)
 	}
 
 	if st.Subtitle {
@@ -1534,64 +1535,6 @@ func (a *App) compositeSubtitleText(pix []byte, winW, winH int, lay overlayLayou
 
 // —— 分层窗口表面与提交 ——
 
-func (a *App) ensureLayerSurface(w, h int32) bool {
-	if a.layerDC != 0 && a.layerBmp != 0 && a.layerBits != nil && a.layerDCW == w && a.layerDCH == h {
-		return true
-	}
-	a.releaseLayerSurface()
-	dc, _, _ := procCreateCompatibleDC.Call(0)
-	if dc == 0 {
-		return false
-	}
-	var bmi BITMAPINFO
-	bmi.Header.BiSize = uint32(unsafe.Sizeof(BITMAPINFOHEADER{}))
-	bmi.Header.BiWidth = w
-	bmi.Header.BiHeight = -h
-	bmi.Header.BiPlanes = 1
-	bmi.Header.BiBitCount = 32
-	bmi.Header.BiCompression = BI_RGB
-	var bits unsafe.Pointer
-	bmp, _, _ := procCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	if bmp == 0 || bits == nil {
-		if bmp != 0 {
-			procDeleteObject.Call(bmp)
-		}
-		procDeleteDC.Call(dc)
-		return false
-	}
-	old, _, _ := procSelectObject.Call(dc, bmp)
-	a.layerDC = dc
-	a.layerBmp = bmp
-	a.layerOldBmp = old
-	a.layerBits = bits
-	a.layerDCW = w
-	a.layerDCH = h
-	a.layerPix = make([]byte, int(w)*int(h)*4)
-	return true
-}
-
-func (a *App) releaseLayerSurface() {
-	if a.layerDC != 0 {
-		if a.layerOldBmp != 0 {
-			procSelectObject.Call(a.layerDC, a.layerOldBmp)
-			a.layerOldBmp = 0
-		}
-		if a.layerBmp != 0 {
-			procDeleteObject.Call(a.layerBmp)
-			a.layerBmp = 0
-		}
-		procDeleteDC.Call(a.layerDC)
-		a.layerDC = 0
-	} else if a.layerBmp != 0 {
-		procDeleteObject.Call(a.layerBmp)
-		a.layerBmp = 0
-	}
-	a.layerBits = nil
-	a.layerDCW = 0
-	a.layerDCH = 0
-	a.layerPix = nil
-}
-
 func (a *App) renderOverlay() {
 	if a.overHwnd == 0 || !a.overVisible {
 		return
@@ -1603,43 +1546,14 @@ func (a *App) renderOverlay() {
 		return
 	}
 	lay := a.overlayLayoutFor(st.Subtitle, st.Finishable)
-	if !a.ensureLayerSurface(lay.winW, lay.winH) {
+	if !a.layer.ensure(lay.winW, lay.winH) {
 		return
 	}
-	need := int(lay.winW) * int(lay.winH) * 4
-	if len(a.layerPix) != need {
-		a.layerPix = make([]byte, need)
-	}
-	a.compositeOverlay(a.layerPix, lay, st)
-	dst := unsafe.Slice((*byte)(a.layerBits), need)
-	copy(dst, a.layerPix)
+	a.compositeOverlay(a.layer.pix, lay, st)
+	a.layer.blit()
 
-	hdcScreen, _, _ := procGetDC.Call(0)
-	if hdcScreen == 0 {
-		return
-	}
-	size := SIZE{Cx: lay.winW, Cy: lay.winH}
-	srcPt := POINT{X: 0, Y: 0}
-	dstPt := POINT{X: a.overX, Y: a.overY}
-	blend := BLENDFUNCTION{
-		BlendOp:             AC_SRC_OVER,
-		BlendFlags:          0,
-		SourceConstantAlpha: 255,
-		AlphaFormat:         AC_SRC_ALPHA,
-	}
-	r, _, callErr := procUpdateLayeredWindow.Call(
-		a.overHwnd,
-		hdcScreen,
-		uintptr(unsafe.Pointer(&dstPt)),
-		uintptr(unsafe.Pointer(&size)),
-		a.layerDC,
-		uintptr(unsafe.Pointer(&srcPt)),
-		0,
-		uintptr(unsafe.Pointer(&blend)),
-		ULW_ALPHA,
-	)
-	procReleaseDC.Call(0, hdcScreen)
-	if r == 0 && !a.updateWarned {
+	attempted, ok, callErr := a.layer.upload(a.overHwnd, a.overX, a.overY, 255, 0)
+	if attempted && !ok && !a.updateWarned {
 		a.updateWarned = true
 		log.Printf("[OVERLAY] UpdateLayeredWindow failed: %v", callErr)
 	}

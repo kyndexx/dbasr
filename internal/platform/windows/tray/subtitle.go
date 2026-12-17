@@ -262,54 +262,29 @@ func (a *App) registerSubtitleHotkeyWithFallback(hwnd uintptr) {
 		return
 	}
 	cfg := a.subtitleConfig()
-	type candidate struct {
-		mod, vk uintptr
-		name    string
-	}
-	var candidates []candidate
-	addCandidate := func(name string, mod, vk uintptr) {
-		if hotkeyCfg.enabled && mod == hotkeyCfg.Mod && vk == hotkeyCfg.Vk {
-			return
-		}
-		for _, c := range candidates {
-			if c.mod == mod && c.vk == vk {
-				return
-			}
-		}
-		candidates = append(candidates, candidate{mod: mod, vk: vk, name: name})
-	}
+	var configured *hotkeyCandidate
 	if mod, vk, name, err := ParseHotkey(cfg.Hotkey); err == nil {
-		addCandidate(name, mod, vk)
+		configured = &hotkeyCandidate{mod: mod, vk: vk, name: name}
 	}
-	fallbacks := []struct {
-		mod, vk uintptr
-		name    string
-	}{
-		{2 | MOD_ALT, 0x48, "Ctrl+Alt+H"},
-		{2 | MOD_ALT, 0x4A, "Ctrl+Alt+J"},
-		{2 | 4, 0x48, "Ctrl+Shift+H"},
-		{2 | 4, 0x4A, "Ctrl+Shift+J"},
-	}
-	for _, fb := range fallbacks {
-		addCandidate(fb.name, fb.mod, fb.vk)
-	}
+	candidates := buildHotkeyCandidates(configured, subtitleFallbackHotkeys, func(mod, vk uintptr) bool {
+		return hotkeyCfg.enabled && mod == hotkeyCfg.Mod && vk == hotkeyCfg.Vk
+	})
 
-	for i, c := range candidates {
-		r, _, _ := procRegisterHotKey.Call(hwnd, hotkeyIDSubtitle, c.mod, c.vk)
-		if r != 0 {
-			cfg.Hotkey = c.name
-			cfg = config.NormalizeSubtitleConfig(cfg)
-			a.setSubtitleConfig(cfg)
-			a.subtitleHotkeyRegistered = true
-			if i > 0 {
-				log.Printf("[HOTKEY] subtitle configured hotkey unavailable, using fallback %s", c.name)
-			} else {
-				log.Printf("[HOTKEY] subtitle %s ready", c.name)
-			}
-			return
-		}
+	register := func(mod, vk uintptr) bool {
+		return registerHotKeyFn(hwnd, hotkeyIDSubtitle, mod, vk)
 	}
-	a.subtitleHotkeyRegistered = false
+	i, c, ok := registerFirstHotkeyCandidate(candidates, register)
+	if ok {
+		cfg.Hotkey = c.name
+		cfg = config.NormalizeSubtitleConfig(cfg)
+		a.setSubtitleConfig(cfg)
+		if i > 0 {
+			log.Printf("[HOTKEY] subtitle configured hotkey unavailable, using fallback %s", c.name)
+		} else {
+			log.Printf("[HOTKEY] subtitle %s ready", c.name)
+		}
+		return
+	}
 	log.Printf("[ERROR] Could not register subtitle hotkey!")
 }
 

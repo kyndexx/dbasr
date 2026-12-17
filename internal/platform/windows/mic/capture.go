@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -80,15 +79,13 @@ type Capture struct {
 	event  syscall.Handle
 	waveIn uintptr
 
-	headers   []WaveHdr
-	bufs      [][]byte
-	prepared  []bool
-	bufActive []bool
+	headers  []WaveHdr
+	bufs     [][]byte
+	prepared []bool
 
 	dataCh    chan []byte
 	closeCh   chan struct{}
 	closeOnce sync.Once
-	closed    atomic.Bool
 	wg        sync.WaitGroup
 }
 
@@ -109,7 +106,6 @@ func newCaptureWithDevice(sampleRate, channels, frameDurationMs int, deviceID ui
 		headers:        make([]WaveHdr, numBuffers),
 		bufs:           make([][]byte, numBuffers),
 		prepared:       make([]bool, numBuffers),
-		bufActive:      make([]bool, numBuffers),
 		dataCh:         make(chan []byte, 128),
 		closeCh:        make(chan struct{}),
 	}
@@ -117,13 +113,7 @@ func newCaptureWithDevice(sampleRate, channels, frameDurationMs int, deviceID ui
 
 func (c *Capture) DataCh() <-chan []byte { return c.dataCh }
 
-func (c *Capture) Start() error {
-	ev, _, _ := procCreateEvent.Call(0, 1, 0, 0)
-	if ev == 0 {
-		return fmt.Errorf("CreateEvent failed")
-	}
-	c.event = syscall.Handle(ev)
-
+func (c *Capture) waveFormat() WaveFormatEx {
 	wf := WaveFormatEx{
 		wFormatTag:     WAVE_FORMAT_PCM,
 		nChannels:      uint16(c.channels),
@@ -132,6 +122,51 @@ func (c *Capture) Start() error {
 		nBlockAlign:    uint16(c.channels * 2),
 	}
 	wf.nAvgBytesPerSec = wf.nSamplesPerSec * uint32(wf.nBlockAlign)
+	return wf
+}
+
+// validateCaptureParams 校验 waveIn 采集参数，与 CaptureSystemRecord/
+// CaptureProcessRecord 保持一致的错误约定，避免构造非正帧长导致 panic。
+func validateCaptureParams(sampleRate, channels, frameDurationMs int) error {
+	if sampleRate <= 0 {
+		return fmt.Errorf("mic: invalid sample rate %d", sampleRate)
+	}
+	if frameDurationMs <= 0 {
+		return fmt.Errorf("mic: invalid frame duration %d ms", frameDurationMs)
+	}
+	if channels <= 0 {
+		return fmt.Errorf("mic: invalid channel count %d", channels)
+	}
+	if frameSamples := int64(sampleRate) * int64(frameDurationMs) / 1000; frameSamples <= 0 {
+		return fmt.Errorf("mic: invalid frame size for %d Hz / %d ms", sampleRate, frameDurationMs)
+	}
+	return nil
+}
+
+func validateCaptureRecordArgs(sampleRate, channels, frameDurationMs int, onFrame func([]byte) error) error {
+	if err := validateCaptureParams(sampleRate, channels, frameDurationMs); err != nil {
+		return err
+	}
+	if onFrame == nil {
+		return fmt.Errorf("mic: nil frame callback")
+	}
+	return nil
+}
+
+func (c *Capture) Start() error {
+	if err := validateCaptureParams(c.sampleRate, c.channels, c.frameDuration); err != nil {
+		return err
+	}
+	if c.frameBytes <= 0 {
+		return fmt.Errorf("mic: invalid frame size for %d Hz / %d ms", c.sampleRate, c.frameDuration)
+	}
+	ev, _, _ := procCreateEvent.Call(0, 1, 0, 0)
+	if ev == 0 {
+		return fmt.Errorf("CreateEvent failed")
+	}
+	c.event = syscall.Handle(ev)
+
+	wf := c.waveFormat()
 
 	open := func(deviceID uintptr) uintptr {
 		c.waveIn = 0
@@ -189,7 +224,6 @@ func (c *Capture) Start() error {
 			c.cleanupStart()
 			return fmt.Errorf("waveInAddBuffer[%d]: %d", i, ret)
 		}
-		c.bufActive[i] = true
 	}
 
 	ret, _, _ = procWaveInStart.Call(c.waveIn)
@@ -212,7 +246,6 @@ func (c *Capture) cleanupStart() {
 				procWaveInUnprepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(&c.headers[i])), unsafe.Sizeof(WaveHdr{}))
 				c.prepared[i] = false
 			}
-			c.bufActive[i] = false
 		}
 		procWaveInClose.Call(c.waveIn)
 		c.waveIn = 0
@@ -260,17 +293,20 @@ func (c *Capture) processLoop() {
 
 			// 复用同一块 waveIn 缓冲，仅重置 header 后重新入队
 			procWaveInUnprepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{}))
-			c.bufActive[idx] = false
+			c.prepared[idx] = false
 			hdr.dwFlags = 0
 			hdr.dwBytesRecorded = 0
 			hdr.dwBufferLength = uint32(c.frameBytes)
 			hdr.lpData = uintptr(unsafe.Pointer(&buf[0]))
 
-			if ret, _, _ := procWaveInPrepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{})); ret == MMSYSERR_NOERROR {
-				c.bufActive[idx] = true
-				if ret, _, _ = procWaveInAddBuffer.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{})); ret != MMSYSERR_NOERROR {
-					c.bufActive[idx] = false
+			if prepRet, _, _ := procWaveInPrepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{})); prepRet == MMSYSERR_NOERROR {
+				c.prepared[idx] = true
+				if addRet, _, _ := procWaveInAddBuffer.Call(c.waveIn, uintptr(unsafe.Pointer(hdr)), unsafe.Sizeof(WaveHdr{})); addRet != MMSYSERR_NOERROR {
+					// header 已 prepare，prepared[idx] 保持 true，Close 会负责 unprepared。
+					log.Printf("[MIC] waveInAddBuffer[%d] re-arm failed: err=%d", idx, addRet)
 				}
+			} else {
+				log.Printf("[MIC] waveInPrepareHeader[%d] re-arm failed: err=%d", idx, prepRet)
 			}
 		}
 
@@ -280,7 +316,6 @@ func (c *Capture) processLoop() {
 
 func (c *Capture) Close() {
 	c.closeOnce.Do(func() {
-		c.closed.Store(true)
 		close(c.closeCh)
 		if c.event != 0 {
 			procSetEvent.Call(uintptr(c.event))
@@ -295,7 +330,6 @@ func (c *Capture) Close() {
 					procWaveInUnprepareHeader.Call(c.waveIn, uintptr(unsafe.Pointer(&c.headers[i])), unsafe.Sizeof(WaveHdr{}))
 					c.prepared[i] = false
 				}
-				c.bufActive[i] = false
 			}
 			procWaveInClose.Call(c.waveIn)
 			c.waveIn = 0
@@ -312,6 +346,12 @@ func (c *Capture) Close() {
 
 // CaptureRecord 使用当前首选麦克风持续采集 PCM，直到 ctx 取消或回调返回错误。
 func CaptureRecord(ctx context.Context, sampleRate, channels, frameDurationMs int, onFrame func([]byte) error) error {
+	if err := validateCaptureRecordArgs(sampleRate, channels, frameDurationMs, onFrame); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c := NewCapture(sampleRate, channels, frameDurationMs)
 	return captureRecordLoop(ctx, c, onFrame)
 }
@@ -320,6 +360,12 @@ func CaptureRecord(ctx context.Context, sampleRate, channels, frameDurationMs in
 // deviceID 为 DefaultDeviceID 或 0 时使用系统默认输入设备（WAVE_MAPPER）；
 // 指定设备打开失败时回退到 WAVE_MAPPER。
 func CaptureRecordDevice(ctx context.Context, sampleRate, channels, frameDurationMs int, deviceID uint32, onFrame func([]byte) error) error {
+	if err := validateCaptureRecordArgs(sampleRate, channels, frameDurationMs, onFrame); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c := newCaptureWithDevice(sampleRate, channels, frameDurationMs, deviceID, true)
 	return captureRecordLoop(ctx, c, onFrame)
 }

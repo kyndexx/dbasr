@@ -184,31 +184,6 @@ func sameExeNodes(a, b procNode) bool {
 	return false
 }
 
-// resolveProcessRoot 沿父进程链向上归并同 exe 路径的祖先，返回根进程 PID。
-func resolveProcessRoot(pid uint32, nodes map[uint32]procNode) uint32 {
-	if _, ok := nodes[pid]; !ok {
-		return pid
-	}
-	cur := pid
-	seen := map[uint32]bool{pid: true}
-	for i := 0; i < 64; i++ {
-		node, ok := nodes[cur]
-		if !ok {
-			break
-		}
-		parent, ok := nodes[node.PPID]
-		if !ok || parent.PID == cur || seen[parent.PID] {
-			break
-		}
-		if !sameExeNodes(node, parent) {
-			break
-		}
-		seen[parent.PID] = true
-		cur = parent.PID
-	}
-	return cur
-}
-
 type processPathResolver struct {
 	nodes map[uint32]procNode
 	cache map[uint32]string

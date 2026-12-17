@@ -176,12 +176,16 @@ func (m *subtitleManager) isBusy() bool {
 	return m.run != nil || m.active
 }
 
-func (m *subtitleManager) deactivate(r *subtitleRun) {
+// deactivate 标记当前运行不再活跃；返回调用前是否仍处于 active 状态。
+func (m *subtitleManager) deactivate(r *subtitleRun) bool {
 	m.mu.Lock()
-	if m.run == r {
-		m.active = false
+	defer m.mu.Unlock()
+	if m.run != r {
+		return false
 	}
-	m.mu.Unlock()
+	wasActive := m.active
+	m.active = false
+	return wasActive
 }
 
 // finishRun 清理运行引用；返回 true 表示此前仍处于 active 状态（异常退出需要复位托盘）。
@@ -228,7 +232,6 @@ type subtitleRun struct {
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
-	stopAt   atomic.Int64
 	done     chan struct{}
 
 	dropped       atomic.Uint64
@@ -240,6 +243,7 @@ type subtitleRun struct {
 	provisionalSince time.Time // 当前 provisional 从空变为非空的起点，供主动切块计时
 	silence          subtitle.SilenceTracker
 	stopping         bool
+	finalized        bool
 	status           string
 	level            OverlayLevel
 
@@ -369,7 +373,6 @@ func (r *subtitleRun) forceAbort() {
 // 若当前仍连接，会话循环会短超时 FinishSession 收尾后退出；若在重连则直接取消。
 func (r *subtitleRun) requestStop(status string, level OverlayLevel) {
 	r.stopOnce.Do(func() {
-		r.stopAt.Store(r.eng.now().UnixNano())
 		r.mu.Lock()
 		r.stopping = true
 		r.noticeSeq++
@@ -392,6 +395,7 @@ func (r *subtitleRun) requestStop(status string, level OverlayLevel) {
 		r.stopCancel()
 
 		ui := r.eng.ui
+		r.displayMu.Lock()
 		stopSubtitleUI(
 			ui.SetOverlayAudioLevel,
 			ui.SetSubtitleFullText,
@@ -400,6 +404,7 @@ func (r *subtitleRun) requestStop(status string, level OverlayLevel) {
 			ui.SetSubtitleActive,
 			full, status, level,
 		)
+		r.displayMu.Unlock()
 	})
 }
 
@@ -421,8 +426,10 @@ func stopSubtitleUI(
 }
 
 func (r *subtitleRun) setStatusIfNotStopping(status string, level OverlayLevel) {
+	r.displayMu.Lock()
+	defer r.displayMu.Unlock()
 	r.mu.Lock()
-	if r.stopping {
+	if r.stopping || r.finalized {
 		r.mu.Unlock()
 		return
 	}
@@ -450,9 +457,11 @@ func (r *subtitleRun) notifyAudioFallback(text string) {
 	if text == "" {
 		text = subtitleStatusSystemFallback
 	}
+	r.displayMu.Lock()
 	r.mu.Lock()
-	if r.stopping {
+	if r.stopping || r.finalized {
 		r.mu.Unlock()
+		r.displayMu.Unlock()
 		return
 	}
 	r.noticeSeq++
@@ -463,6 +472,7 @@ func (r *subtitleRun) notifyAudioFallback(text string) {
 	r.level = OverlayWarning
 	r.mu.Unlock()
 	r.eng.ui.SetSubtitleStatus(text, OverlayWarning)
+	r.displayMu.Unlock()
 
 	// Snapshot duration synchronously on the caller's goroutine so the tracked
 	// timer goroutine never reads the package variable concurrently with tests
@@ -475,8 +485,10 @@ func (r *subtitleRun) notifyAudioFallback(text string) {
 		if !r.eng.sleepCtx(r.stopCtx, d) {
 			return
 		}
+		r.displayMu.Lock()
+		defer r.displayMu.Unlock()
 		r.mu.Lock()
-		if r.stopping || r.noticeSeq != seq || r.noticeText == "" {
+		if r.finalized || r.stopping || r.noticeSeq != seq || r.noticeText == "" {
 			r.mu.Unlock()
 			return
 		}
@@ -492,10 +504,6 @@ func (r *subtitleRun) notifyAudioFallback(text string) {
 		r.mu.Unlock()
 		r.eng.ui.SetSubtitleStatus(restoreStatus, restoreLevel)
 	})
-}
-
-func (r *subtitleRun) notifySystemAudioFallback() {
-	r.notifyAudioFallback(subtitleStatusSystemFallback)
 }
 
 func (r *subtitleRun) resetSilenceForSourceSwitch() {
@@ -537,6 +545,10 @@ func (r *subtitleRun) refreshDisplay() {
 	r.displayMu.Lock()
 	defer r.displayMu.Unlock()
 	r.mu.Lock()
+	if r.finalized {
+		r.mu.Unlock()
+		return
+	}
 	full := r.displayTextLocked()
 	r.mu.Unlock()
 	r.pushDisplay(full)
@@ -696,6 +708,9 @@ func (r *subtitleRun) run() {
 
 func (r *subtitleRun) finalize() {
 	defer close(r.done)
+	r.mu.Lock()
+	r.finalized = true
+	r.mu.Unlock()
 	if r.cancel != nil {
 		r.cancel()
 	}
@@ -716,13 +731,17 @@ func (r *subtitleRun) finalize() {
 		translator.Close()
 	}
 	ui := r.eng.ui
+	r.displayMu.Lock()
 	ui.SetOverlayAudioLevel(0)
 	ui.HideSubtitleOverlay()
 	r.eng.client.Reset()
-	wasActive := r.eng.subtitle.finishRun(r)
-	if wasActive {
+	// 先复位托盘/悬浮窗 active 状态，再把 run 从管理器发布为 nil；
+	// 避免旧 run 的清理回调覆盖随后启动的新 run。
+	if wasActive := r.eng.subtitle.deactivate(r); wasActive {
 		ui.SetSubtitleActive(false)
 	}
+	r.eng.subtitle.finishRun(r)
+	r.displayMu.Unlock()
 	_ = r.eng.Prewarm()
 }
 
@@ -1230,11 +1249,4 @@ func (r *subtitleRun) captureFinished() bool {
 	default:
 		return false
 	}
-}
-
-func (r *subtitleRun) stopTime() time.Time {
-	if ns := r.stopAt.Load(); ns != 0 {
-		return time.Unix(0, ns)
-	}
-	return r.eng.now()
 }

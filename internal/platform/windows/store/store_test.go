@@ -94,6 +94,23 @@ func TestCredentialsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLoadCredentialsNormalizesStoredToken(t *testing.T) {
+	withTestRegistry(t)
+	t.Chdir(t.TempDir())
+
+	setTestRegistryString(t, registrySubKey, valueDeviceID, "123")
+	setTestRegistryString(t, registrySubKey, valueInstallID, "456")
+	setTestRegistryString(t, registrySubKey, valueToken, "stale-token")
+
+	creds, ok, err := LoadCredentials()
+	if err != nil || !ok {
+		t.Fatalf("LoadCredentials() = (%v, %v, %v)", creds, ok, err)
+	}
+	if creds.DeviceID != "123" || creds.InstallID != "456" || creds.Token != device.ASRAppKey {
+		t.Fatalf("LoadCredentials() = %+v, want normalized token %q", creds, device.ASRAppKey)
+	}
+}
+
 func TestHotkeyRoundTrip(t *testing.T) {
 	withTestRegistry(t)
 	t.Chdir(t.TempDir())

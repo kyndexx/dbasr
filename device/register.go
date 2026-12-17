@@ -43,6 +43,23 @@ type DeviceCredentials struct {
 	Token      string `json:"token"`
 }
 
+// NormalizeToken returns the fixed ASR app key required for WebSocket auth.
+func NormalizeToken(token string) string {
+	if token == ASRAppKey {
+		return token
+	}
+	return ASRAppKey
+}
+
+// NormalizeCredentials forces c.Token to the fixed ASR app key. A nil receiver
+// is a no-op.
+func NormalizeCredentials(c *DeviceCredentials) {
+	if c == nil {
+		return
+	}
+	c.Token = NormalizeToken(c.Token)
+}
+
 func NewCredentials() *DeviceCredentials {
 	return &DeviceCredentials{
 		CDID:       uuidV4(),
@@ -200,6 +217,6 @@ func (c *DeviceCredentials) GetToken() error {
 
 	// ASR WebSocket 现在直接用官方客户端内置的固定 app key 鉴权，
 	// 不再使用 settings 接口下发的 app_key（该值已不能用于后端路由）。
-	c.Token = ASRAppKey
+	c.Token = NormalizeToken(c.Token)
 	return nil
 }

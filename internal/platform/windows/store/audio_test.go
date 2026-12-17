@@ -34,6 +34,21 @@ func registryValueExists(t *testing.T, subKey, name string) bool {
 	return cmd.Run() == nil
 }
 
+func loadSubtitleAudioSourceForTest() (source string, deviceID uint32, err error) {
+	cfg, err := LoadSubtitleAudioConfig()
+	if err != nil {
+		return config.AudioSourceSystem, config.DefaultInputDeviceID, err
+	}
+	return cfg.Source, cfg.DeviceID, nil
+}
+
+func saveSubtitleAudioSourceForTest(source string, deviceID uint32) error {
+	return SaveSubtitleAudioConfig(config.SubtitleAudioConfig{
+		Source:   source,
+		DeviceID: deviceID,
+	})
+}
+
 func TestInputDeviceMissingReadOnly(t *testing.T) {
 	withTestRegistry(t)
 	t.Chdir(t.TempDir())
@@ -142,9 +157,9 @@ func TestSubtitleAudioSourceDefaultsReadOnly(t *testing.T) {
 	withTestRegistry(t)
 	t.Chdir(t.TempDir())
 
-	source, deviceID, err := LoadSubtitleAudioSource()
+	source, deviceID, err := loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceSystem || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() = (%q, %d, %v), want (%q, %d, nil)",
+		t.Fatalf("loadSubtitleAudioSourceForTest() = (%q, %d, %v), want (%q, %d, nil)",
 			source, deviceID, err, config.AudioSourceSystem, config.DefaultInputDeviceID)
 	}
 	if registryKeyExists(t, registrySubKey) {
@@ -162,8 +177,8 @@ func TestSubtitleAudioSourceDefaultsReadOnly(t *testing.T) {
 func TestSubtitleAudioSourceMicDefaultOnFreshKey(t *testing.T) {
 	withTestRegistry(t)
 
-	if err := SaveSubtitleAudioSource(config.AudioSourceMic, config.DefaultInputDeviceID); err != nil {
-		t.Fatalf("SaveSubtitleAudioSource(mic,default) on missing key: %v", err)
+	if err := saveSubtitleAudioSourceForTest(config.AudioSourceMic, config.DefaultInputDeviceID); err != nil {
+		t.Fatalf("saveSubtitleAudioSourceForTest(mic,default) on missing key: %v", err)
 	}
 	if !registryValueExists(t, registrySubKey, valueSubtitleAudioSource) {
 		t.Fatal("SubtitleAudioSource should be written")
@@ -171,9 +186,9 @@ func TestSubtitleAudioSourceMicDefaultOnFreshKey(t *testing.T) {
 	if registryValueExists(t, registrySubKey, valueSubtitleAudioDeviceID) {
 		t.Fatal("SubtitleAudioDeviceID should not be written for default device")
 	}
-	source, deviceID, err := LoadSubtitleAudioSource()
+	source, deviceID, err := loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceMic || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() = (%q, %d, %v), want (mic, %d, nil)",
+		t.Fatalf("loadSubtitleAudioSourceForTest() = (%q, %d, %v), want (mic, %d, nil)",
 			source, deviceID, err, config.DefaultInputDeviceID)
 	}
 }
@@ -182,15 +197,15 @@ func TestSubtitleAudioSourceRoundTrip(t *testing.T) {
 	withTestRegistry(t)
 	t.Chdir(t.TempDir())
 
-	if err := SaveSubtitleAudioSource(config.AudioSourceMic, 3); err != nil {
-		t.Fatalf("SaveSubtitleAudioSource(mic,3): %v", err)
+	if err := saveSubtitleAudioSourceForTest(config.AudioSourceMic, 3); err != nil {
+		t.Fatalf("saveSubtitleAudioSourceForTest(mic,3): %v", err)
 	}
 	if !registryKeyExists(t, registrySubKey) {
 		t.Fatal("SaveSubtitleAudioSource did not create registry key")
 	}
-	source, deviceID, err := LoadSubtitleAudioSource()
+	source, deviceID, err := loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceMic || deviceID != 3 {
-		t.Fatalf("LoadSubtitleAudioSource() = (%q, %d, %v), want (mic, 3, nil)", source, deviceID, err)
+		t.Fatalf("loadSubtitleAudioSourceForTest() = (%q, %d, %v), want (mic, 3, nil)", source, deviceID, err)
 	}
 
 	out, err := exec.Command("reg", "query", `HKCU\`+registrySubKey, "/v", valueSubtitleAudioSource).CombinedOutput()
@@ -203,37 +218,37 @@ func TestSubtitleAudioSourceRoundTrip(t *testing.T) {
 	}
 
 	// 覆盖麦克风设备 ID。
-	if err := SaveSubtitleAudioSource(config.AudioSourceMic, 7); err != nil {
-		t.Fatalf("SaveSubtitleAudioSource(mic,7): %v", err)
+	if err := saveSubtitleAudioSourceForTest(config.AudioSourceMic, 7); err != nil {
+		t.Fatalf("saveSubtitleAudioSourceForTest(mic,7): %v", err)
 	}
-	source, deviceID, err = LoadSubtitleAudioSource()
+	source, deviceID, err = loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceMic || deviceID != 7 {
-		t.Fatalf("LoadSubtitleAudioSource() overwrite = (%q, %d, %v), want (mic, 7, nil)", source, deviceID, err)
+		t.Fatalf("loadSubtitleAudioSourceForTest() overwrite = (%q, %d, %v), want (mic, 7, nil)", source, deviceID, err)
 	}
 
 	// mic + 默认设备：删除设备值，读取返回 DefaultDeviceID。
-	if err := SaveSubtitleAudioSource(config.AudioSourceMic, config.DefaultInputDeviceID); err != nil {
-		t.Fatalf("SaveSubtitleAudioSource(mic,default): %v", err)
+	if err := saveSubtitleAudioSourceForTest(config.AudioSourceMic, config.DefaultInputDeviceID); err != nil {
+		t.Fatalf("saveSubtitleAudioSourceForTest(mic,default): %v", err)
 	}
 	if registryValueExists(t, registrySubKey, valueSubtitleAudioDeviceID) {
 		t.Fatal("SubtitleAudioDeviceID should be deleted for default device")
 	}
-	source, deviceID, err = LoadSubtitleAudioSource()
+	source, deviceID, err = loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceMic || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() mic/default = (%q, %d, %v), want (mic, %d, nil)",
+		t.Fatalf("loadSubtitleAudioSourceForTest() mic/default = (%q, %d, %v), want (mic, %d, nil)",
 			source, deviceID, err, config.DefaultInputDeviceID)
 	}
 
 	// 切回 system：读取忽略旧的设备值。
-	if err := SaveSubtitleAudioSource(config.AudioSourceMic, 9); err != nil {
-		t.Fatalf("SaveSubtitleAudioSource(mic,9): %v", err)
+	if err := saveSubtitleAudioSourceForTest(config.AudioSourceMic, 9); err != nil {
+		t.Fatalf("saveSubtitleAudioSourceForTest(mic,9): %v", err)
 	}
-	if err := SaveSubtitleAudioSource(config.AudioSourceSystem, 9); err != nil {
-		t.Fatalf("SaveSubtitleAudioSource(system,9): %v", err)
+	if err := saveSubtitleAudioSourceForTest(config.AudioSourceSystem, 9); err != nil {
+		t.Fatalf("saveSubtitleAudioSourceForTest(system,9): %v", err)
 	}
-	source, deviceID, err = LoadSubtitleAudioSource()
+	source, deviceID, err = loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceSystem || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() system = (%q, %d, %v), want (system, %d, nil)",
+		t.Fatalf("loadSubtitleAudioSourceForTest() system = (%q, %d, %v), want (system, %d, nil)",
 			source, deviceID, err, config.DefaultInputDeviceID)
 	}
 
@@ -250,42 +265,42 @@ func TestSubtitleAudioSourceInvalidAndMissingDevice(t *testing.T) {
 	withTestRegistry(t)
 
 	// 非法 source 归一为 system。
-	if err := SaveSubtitleAudioSource("bogus", 4); err != nil {
-		t.Fatalf("SaveSubtitleAudioSource(bogus): %v", err)
+	if err := saveSubtitleAudioSourceForTest("bogus", 4); err != nil {
+		t.Fatalf("saveSubtitleAudioSourceForTest(bogus): %v", err)
 	}
 	out, err := exec.Command("reg", "query", `HKCU\`+registrySubKey, "/v", valueSubtitleAudioSource).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), config.AudioSourceSystem) {
 		t.Fatalf("invalid source should be normalized to system: %v: %s", err, out)
 	}
-	source, deviceID, err := LoadSubtitleAudioSource()
+	source, deviceID, err := loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceSystem || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() after invalid = (%q, %d, %v)", source, deviceID, err)
+		t.Fatalf("loadSubtitleAudioSourceForTest() after invalid = (%q, %d, %v)", source, deviceID, err)
 	}
 
 	// 注册表里被手工写入非法字符串 / 错误类型时按默认处理，不报错。
 	setTestRegistryString(t, registrySubKey, valueSubtitleAudioSource, "unknown")
-	source, deviceID, err = LoadSubtitleAudioSource()
+	source, deviceID, err = loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceSystem || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() invalid string = (%q, %d, %v)", source, deviceID, err)
+		t.Fatalf("loadSubtitleAudioSourceForTest() invalid string = (%q, %d, %v)", source, deviceID, err)
 	}
 	setTestRegistryDWORD(t, registrySubKey, valueSubtitleAudioSource, 1)
-	source, deviceID, err = LoadSubtitleAudioSource()
+	source, deviceID, err = loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceSystem || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() wrong type = (%q, %d, %v)", source, deviceID, err)
+		t.Fatalf("loadSubtitleAudioSourceForTest() wrong type = (%q, %d, %v)", source, deviceID, err)
 	}
 
 	// source=mic 但缺少 SubtitleAudioDeviceID 时返回 DefaultDeviceID。
 	setTestRegistryString(t, registrySubKey, valueSubtitleAudioSource, config.AudioSourceMic)
-	source, deviceID, err = LoadSubtitleAudioSource()
+	source, deviceID, err = loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceMic || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() mic missing device = (%q, %d, %v)", source, deviceID, err)
+		t.Fatalf("loadSubtitleAudioSourceForTest() mic missing device = (%q, %d, %v)", source, deviceID, err)
 	}
 
 	// 设备值类型错误也回退默认，不报错。
 	setTestRegistryString(t, registrySubKey, valueSubtitleAudioDeviceID, "not-a-dword")
-	source, deviceID, err = LoadSubtitleAudioSource()
+	source, deviceID, err = loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceMic || deviceID != config.DefaultInputDeviceID {
-		t.Fatalf("LoadSubtitleAudioSource() mic bad device = (%q, %d, %v)", source, deviceID, err)
+		t.Fatalf("loadSubtitleAudioSourceForTest() mic bad device = (%q, %d, %v)", source, deviceID, err)
 	}
 }
 
@@ -347,7 +362,7 @@ func TestSubtitleAudioProcessConfigRoundTripAndCleanup(t *testing.T) {
 			t.Fatalf("registry value %s type = %s, want %s (err=%v): %s", value, strings.TrimSpace(string(out)), wantType, err, out)
 		}
 	}
-	source, deviceID, err := LoadSubtitleAudioSource()
+	source, deviceID, err := loadSubtitleAudioSourceForTest()
 	if err != nil || source != config.AudioSourceProcess || deviceID != config.DefaultInputDeviceID {
 		t.Fatalf("LoadSubtitleAudioSource(process) = (%q, %d, %v)", source, deviceID, err)
 	}

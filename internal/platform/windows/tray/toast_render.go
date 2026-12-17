@@ -45,28 +45,16 @@ type toastLayout struct {
 	opacity   float64
 }
 
-func normalizeToastDPI(dpi int) int {
-	if dpi < 96 {
-		return 96
-	}
-	return dpi
-}
-
-func toastScale(dpi int, v int32) int32 {
-	dpi = normalizeToastDPI(dpi)
-	return int32(float64(v)*float64(dpi)/96.0 + 0.5)
-}
-
 func toastLayoutFor(dpi int) toastLayout {
-	dpi = normalizeToastDPI(dpi)
+	dpi = normalizeDPI(dpi)
 	u := float64(dpi) / 96.0
-	shadowPad := toastScale(dpi, toastShadowLogical)
-	cardW := toastScale(dpi, toastCardWidthLogical)
-	cardH := toastScale(dpi, toastCardHeightLogical)
-	padLeft := toastScale(dpi, toastPadLeftLogical)
-	padRight := toastScale(dpi, toastPadRightLogical)
-	indW := toastScale(dpi, toastIndWidthLogical)
-	textGap := toastScale(dpi, toastTextGapLogical)
+	shadowPad := scaleDPI(dpi, toastShadowLogical)
+	cardW := scaleDPI(dpi, toastCardWidthLogical)
+	cardH := scaleDPI(dpi, toastCardHeightLogical)
+	padLeft := scaleDPI(dpi, toastPadLeftLogical)
+	padRight := scaleDPI(dpi, toastPadRightLogical)
+	indW := scaleDPI(dpi, toastIndWidthLogical)
+	textGap := scaleDPI(dpi, toastTextGapLogical)
 	textLeft := shadowPad + padLeft + indW + textGap
 	textRight := shadowPad + cardW - padRight
 	return toastLayout{
@@ -95,11 +83,7 @@ func toastPosition(work RECT, lay toastLayout, marginLogical int32) (int32, int3
 	if marginLogical < 0 {
 		marginLogical = 0
 	}
-	u := lay.unit
-	if u <= 0 {
-		u = 1
-	}
-	margin := int32(float64(marginLogical)*u + 0.5)
+	margin := scaleUnit(lay.unit, marginLogical)
 	x := work.Right - margin - lay.cardW - lay.shadowPad
 	y := work.Bottom - margin - lay.cardH - lay.shadowPad
 	x, y = clampPosInWork(work, x, y, lay.winW, lay.winH)
@@ -114,23 +98,6 @@ func clipboardToastText(reason string) string {
 		return InputFailPaste + "，" + toastClipboardGenericText
 	default:
 		return toastClipboardGenericText
-	}
-}
-
-func drawToastStatusGlyph(pix []byte, winW, winH int, cx, cy, u float64, level OverlayLevel, c colorF) {
-	drawCircle(pix, winW, winH, cx, cy, 8.6*u, c.r, c.g, c.b, 0.13)
-	switch level {
-	case OverlaySuccess:
-		drawSegment(pix, winW, winH, cx-4.4*u, cy+0.2*u, cx-1.3*u, cy+3.3*u, 1.25*u, c.r, c.g, c.b, 0.96)
-		drawSegment(pix, winW, winH, cx-1.3*u, cy+3.3*u, cx+4.9*u, cy-3.7*u, 1.25*u, c.r, c.g, c.b, 0.96)
-	case OverlayWarning:
-		drawCapsule(pix, winW, winH, cx, cy-1.5*u, 1.0*u, 2.9*u, 0, c.r, c.g, c.b, 0.96)
-		drawCircle(pix, winW, winH, cx, cy+4.3*u, 1.25*u, c.r, c.g, c.b, 0.96)
-	case OverlayError:
-		drawSegment(pix, winW, winH, cx-3.5*u, cy-3.5*u, cx+3.5*u, cy+3.5*u, 1.15*u, c.r, c.g, c.b, 0.96)
-		drawSegment(pix, winW, winH, cx+3.5*u, cy-3.5*u, cx-3.5*u, cy+3.5*u, 1.15*u, c.r, c.g, c.b, 0.96)
-	default:
-		drawCircle(pix, winW, winH, cx, cy, 4.3*u, c.r, c.g, c.b, 0.96)
 	}
 }
 
@@ -243,7 +210,7 @@ func compositeToast(pix []byte, lay toastLayout, level OverlayLevel, mask, shado
 		}
 	}
 
-	drawToastStatusGlyph(pix, winW, winH, indCX, cyMid, u, level, accent)
+	drawStatusGlyph(pix, winW, winH, indCX, cyMid, u, level, accent)
 
 	if mask != nil {
 		dx := int(lay.textLeft)
@@ -281,32 +248,17 @@ func toastMeasureTextRect(hdc, font uintptr, text string, flags uintptr) RECT {
 	return r
 }
 
-func toastMeasureTextWidth(hdc, font uintptr, text string) int32 {
-	r := toastMeasureTextRect(hdc, font, text, DT_LEFT|DT_SINGLELINE|DT_NOPREFIX)
-	return r.Right - r.Left
-}
-
-func toastMeasureTextRectSelected(hdc uintptr, text string, flags uintptr) RECT {
-	var r RECT
-	u := utf16Units(text)
-	if hdc == 0 || len(u) == 0 {
-		return r
-	}
-	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)), uintptr(unsafe.Pointer(&r)), flags|DT_CALCRECT|DT_NOPREFIX)
-	return r
-}
-
 // renderToastTextMask 以 2x 超采样渲染单行文字（超出 maxW 时末尾省略），返回正文和柔和阴影 mask。
 func renderToastTextMask(dpi int, baseFont uintptr, text string, maxW int32) (*textMask, *textMask) {
 	if text == "" || maxW <= 0 {
 		return nil, nil
 	}
-	dpi = normalizeToastDPI(dpi)
+	dpi = normalizeDPI(dpi)
 	face := utf16Ptr("Microsoft YaHei UI")
 	base := baseFont
 	tempBase := uintptr(0)
 	if base == 0 {
-		tempBase = createUIFont(-toastScale(dpi, toastFontSizeLogical), 500, 134, face)
+		tempBase = createUIFont(-scaleDPI(dpi, toastFontSizeLogical), 500, GB2312_CHARSET, face)
 		if tempBase == 0 {
 			return nil, nil
 		}
@@ -321,7 +273,7 @@ func renderToastTextMask(dpi int, baseFont uintptr, text string, maxW int32) (*t
 	defer procDeleteDC.Call(hdc)
 
 	const ss = 2
-	renderFont := createUIFont(-toastScale(dpi, toastFontSizeLogical)*ss, 500, 134, face)
+	renderFont := createUIFont(-scaleDPI(dpi, toastFontSizeLogical)*ss, 500, GB2312_CHARSET, face)
 	if renderFont == 0 {
 		return nil, nil
 	}

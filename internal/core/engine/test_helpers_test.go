@@ -166,19 +166,11 @@ func mustNewRuntime(t *testing.T, opts Options) *Runtime {
 	return rt
 }
 
-func newTestRuntime() *Runtime {
-	rt, err := NewRuntime(baseTestOptions(&fakeUI{}))
-	if err != nil {
-		panic(err)
-	}
-	return rt
-}
-
 // newTestRuntimeFor creates a test Runtime and guarantees Runtime.Close (and
 // client Close exactly once) runs during test cleanup.
 func newTestRuntimeFor(t *testing.T) *Runtime {
 	t.Helper()
-	rt := newTestRuntime()
+	rt := mustNewRuntime(t, baseTestOptions(&fakeUI{}))
 	t.Cleanup(func() { closeTestRuntime(t, rt) })
 	return rt
 }

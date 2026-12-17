@@ -49,9 +49,6 @@ type subtitleAudioOption struct {
 	active           bool
 }
 
-// subAudioItem 兼容字幕输入对话框旧命名。
-type subAudioItem = subtitleAudioOption
-
 func defaultSubtitleAudioConfigUI() config.SubtitleAudioConfig {
 	return config.SubtitleAudioConfig{
 		Source:   config.AudioSourceSystem,
@@ -302,11 +299,11 @@ func subAudioDlgEnsureClass(instance uintptr) bool {
 	if subAudioDlgWndProcAddr == 0 {
 		subAudioDlgWndProcAddr = syscall.NewCallback(subAudioDlgWndProc)
 	}
-	arrow, _, _ := procMicDlgLoadCursorW.Call(0, uintptr(micDlgIDCArrow))
-	className := micDlgUTF16Ptr(subAudioDlgWindowClass)
+	arrow, _, _ := procLoadCursorW.Call(0, uintptr(IDC_ARROW))
+	className := utf16Ptr(subAudioDlgWindowClass)
 	wc := WNDCLASSEX{
 		Size:       uint32(unsafe.Sizeof(WNDCLASSEX{})),
-		Style:      micDlgCSVRedraw | micDlgCSHRedraw,
+		Style:      CS_VREDRAW | CS_HREDRAW,
 		WndProc:    subAudioDlgWndProcAddr,
 		Instance:   instance,
 		Cursor:     arrow,
@@ -318,7 +315,7 @@ func subAudioDlgEnsureClass(instance uintptr) bool {
 		subAudioDlgClassRegistered = true
 		return true
 	}
-	if errno, ok := callErr.(syscall.Errno); ok && errno == micDlgClassAlready {
+	if errno, ok := callErr.(syscall.Errno); ok && errno == ERROR_CLASS_ALREADY_EXISTS {
 		subAudioDlgClassRegistered = true
 		return true
 	}
@@ -341,16 +338,16 @@ func newSubAudioDlgState(a *App) *subAudioDlgState {
 	base.initPalette()
 	base.createFonts()
 	base.createPens()
-	arrow, _, _ := procMicDlgLoadCursorW.Call(0, uintptr(micDlgIDCArrow))
+	arrow, _, _ := procLoadCursorW.Call(0, uintptr(IDC_ARROW))
 	base.cursorArrow = arrow
-	hand, _, _ := procMicDlgLoadCursorW.Call(0, uintptr(micDlgIDCHand))
+	hand, _, _ := procLoadCursorW.Call(0, uintptr(IDC_HAND))
 	base.cursorHand = hand
 
 	d := &subAudioDlgState{micDlgState: base, currentIdx: -1}
-	d.brKnob = base.addBrush(micDlgRGB(245, 247, 252))
-	d.brTrackOffHover = base.addBrush(micDlgRGB(65, 73, 101))
-	d.brTrackDisabled = base.addBrush(micDlgRGB(48, 54, 72))
-	d.brKnobDisabled = base.addBrush(micDlgRGB(118, 126, 148))
+	d.brKnob = base.addBrush(rgb(245, 247, 252))
+	d.brTrackOffHover = base.addBrush(rgb(65, 73, 101))
+	d.brTrackDisabled = base.addBrush(rgb(48, 54, 72))
+	d.brKnobDisabled = base.addBrush(rgb(118, 126, 148))
 	d.loadConfigAndEntries()
 	return d
 }
@@ -408,10 +405,6 @@ func (d *subAudioDlgState) rebuildEntries(resetSelection bool) {
 	d.entries = entries
 	d.currentIdx = currentIdx
 	d.currentName = currentName
-	d.items = make([]micDlgItem, len(entries))
-	for i, it := range entries {
-		d.items[i] = micDlgItem{id: uint32(i), label: it.label}
-	}
 	if currentIdx >= 0 {
 		d.selected = currentIdx
 	} else if resetSelection || d.selected < 0 || d.selected >= len(entries) {
@@ -585,14 +578,14 @@ func (d *subAudioDlgState) rowRect(lay subAudioLayout, idx int) (RECT, bool) {
 
 func (d *subAudioDlgState) hitTest(x, y int32) int {
 	lay := d.subLayout()
-	if micDlgContains(lay.closeBtn, x, y) {
+	if rectContains(lay.closeBtn, x, y) {
 		return micDlgHitClose
 	}
 	if d.supported {
-		if d.processOn && micDlgContains(lay.refreshBtn, x, y) {
+		if d.processOn && rectContains(lay.refreshBtn, x, y) {
 			return subAudioHitRefresh
 		}
-		if micDlgContains(lay.switchRow, x, y) {
+		if rectContains(lay.switchRow, x, y) {
 			return subAudioHitSwitch
 		}
 	}
@@ -602,7 +595,7 @@ func (d *subAudioDlgState) hitTest(x, y int32) int {
 		end = len(d.entries)
 	}
 	for i := start; i < end; i++ {
-		if r, ok := d.rowRect(lay, i); ok && micDlgContains(r, x, y) {
+		if r, ok := d.rowRect(lay, i); ok && rectContains(r, x, y) {
 			return i
 		}
 	}
@@ -610,35 +603,8 @@ func (d *subAudioDlgState) hitTest(x, y int32) int {
 }
 
 func (d *subAudioDlgState) applyWindowShape() {
-	if d.hwnd == 0 {
-		return
-	}
-	if procDwmSetWindowAttribute.Find() == nil {
-		var pref int32 = DWMWCP_ROUND
-		if hr, _, _ := procDwmSetWindowAttribute.Call(
-			d.hwnd,
-			uintptr(DWMWA_WINDOW_CORNER_PREFERENCE),
-			uintptr(unsafe.Pointer(&pref)),
-			4,
-		); int32(hr) == 0 {
-			return
-		}
-	}
 	lay := d.subLayout()
-	diam := d.scale(14) * 2
-	if diam < 4 {
-		diam = 4
-	}
-	rgn, _, _ := procCreateRoundRectRgn.Call(
-		0, 0,
-		uintptr(lay.w+1), uintptr(lay.h+1),
-		uintptr(diam), uintptr(diam),
-	)
-	if rgn != 0 {
-		if r, _, _ := procSetWindowRgn.Call(d.hwnd, rgn, 1); r == 0 {
-			procDeleteObject.Call(rgn)
-		}
-	}
+	applyRoundedWindowShape(d.hwnd, lay.w, lay.h, d.dpi)
 }
 
 func (d *subAudioDlgState) drawToggle(hdc uintptr, r RECT, on, enabled bool) {
@@ -649,9 +615,6 @@ func (d *subAudioDlgState) drawToggle(hdc uintptr, r RECT, on, enabled bool) {
 		knob = d.brKnobDisabled
 	} else if on {
 		track = d.brAccent
-		if d.pressed == subAudioHitSwitch {
-			track = d.brAccent
-		}
 	} else {
 		track = d.brBorder
 		if d.pressed == subAudioHitSwitch || d.hover == subAudioHitSwitch {
@@ -659,7 +622,7 @@ func (d *subAudioDlgState) drawToggle(hdc uintptr, r RECT, on, enabled bool) {
 		}
 	}
 	radius := (r.Bottom - r.Top) / 2
-	micDlgRoundRect(hdc, r, radius, track, d.nullPen)
+	roundRectGDI(hdc, r, radius, track, d.nullPen)
 	knobD := (r.Bottom - r.Top) - d.scale(6)
 	if knobD < 5 {
 		knobD = 5
@@ -671,7 +634,7 @@ func (d *subAudioDlgState) drawToggle(hdc uintptr, r RECT, on, enabled bool) {
 	} else {
 		knobCX = r.Left + d.scale(3) + knobD/2
 	}
-	micDlgFillEllipseBrush(hdc, knobCX, knobCY, knobD, knobD, knob, d.nullPen)
+	fillEllipseBrush(hdc, knobCX, knobCY, knobD, knobD, knob, d.nullPen)
 }
 
 func (d *subAudioDlgState) drawRefreshButton(hdc uintptr, r RECT, textColor uintptr) {
@@ -681,24 +644,24 @@ func (d *subAudioDlgState) drawRefreshButton(hdc uintptr, r RECT, textColor uint
 	if d.pressed == subAudioHitRefresh {
 		fill = d.brSurfacePressed
 		pen = d.penAccent
-		labelColor = micDlgRGB(255, 255, 255)
+		labelColor = rgb(255, 255, 255)
 	} else if d.hover == subAudioHitRefresh {
 		fill = d.brSurfaceHover
 		pen = d.penAccent
 	}
-	micDlgRoundRect(hdc, r, d.scale(7), fill, pen)
-	micDlgDrawText(hdc, d.fontSmall, labelColor, "刷新", r,
-		micDlgDTCenter|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTNoPrefix)
+	roundRectGDI(hdc, r, d.scale(7), fill, pen)
+	drawTextGDI(hdc, d.fontSmall, labelColor, "刷新", r,
+		DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 }
 
 func (d *subAudioDlgState) infoText() (string, uintptr) {
-	mutedColor := micDlgRGB(154, 163, 186)
+	mutedColor := rgb(154, 163, 186)
 	if d.status != "" {
 		switch d.statusLevel {
 		case micDlgStatusSuccess:
-			return d.status, micDlgRGB(61, 220, 151)
+			return d.status, rgb(61, 220, 151)
 		case micDlgStatusError:
-			return d.status, micDlgRGB(255, 107, 107)
+			return d.status, rgb(255, 107, 107)
 		default:
 			return d.status, mutedColor
 		}
@@ -708,7 +671,7 @@ func (d *subAudioDlgState) infoText() (string, uintptr) {
 	}
 	if d.processOn {
 		if d.programsErr != nil {
-			return "枚举程序失败：" + d.programsErr.Error(), micDlgRGB(255, 107, 107)
+			return "枚举程序失败：" + d.programsErr.Error(), rgb(255, 107, 107)
 		}
 		if len(d.entries) == 0 {
 			return "未检测到使用音频的程序，请先播放声音后点击“刷新”。", mutedColor
@@ -722,7 +685,7 @@ func (d *subAudioDlgState) infoText() (string, uintptr) {
 		return "选择程序后保存到注册表，不写文件；下次开启字幕后生效。", mutedColor
 	}
 	if d.devicesErr != nil {
-		return "枚举麦克风失败：" + d.devicesErr.Error(), micDlgRGB(255, 107, 107)
+		return "枚举麦克风失败：" + d.devicesErr.Error(), rgb(255, 107, 107)
 	}
 	return "系统声音或麦克风选择后保存，下次开启字幕后生效；不写入文件。", mutedColor
 }
@@ -741,7 +704,7 @@ func (d *subAudioDlgState) paint(hdc uintptr) {
 		return
 	}
 	d.paintContent(memDC, rc)
-	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, uintptr(micDlgSRCCOPY))
+	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, uintptr(SRCCOPY))
 }
 
 func (d *subAudioDlgState) paintContent(hdc uintptr, rc RECT) {
@@ -749,50 +712,50 @@ func (d *subAudioDlgState) paintContent(hdc uintptr, rc RECT) {
 	h := rc.Bottom - rc.Top
 	lay := d.subLayout()
 
-	procSetBkMode.Call(hdc, uintptr(micDlgTransparent))
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: h}, d.brBg)
+	procSetBkMode.Call(hdc, uintptr(TRANSPARENT))
+	fillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: h}, d.brBg)
 
 	bw := d.scale(1)
 	if bw < 1 {
 		bw = 1
 	}
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: bw}, d.brBorder)
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: h - bw, Right: w, Bottom: h}, d.brBorder)
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: bw, Bottom: h}, d.brBorder)
-	micDlgFillRectBrush(hdc, RECT{Left: w - bw, Top: 0, Right: w, Bottom: h}, d.brBorder)
+	fillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: bw}, d.brBorder)
+	fillRectBrush(hdc, RECT{Left: 0, Top: h - bw, Right: w, Bottom: h}, d.brBorder)
+	fillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: bw, Bottom: h}, d.brBorder)
+	fillRectBrush(hdc, RECT{Left: w - bw, Top: 0, Right: w, Bottom: h}, d.brBorder)
 
 	accentH := d.scale(3)
 	if accentH < 1 {
 		accentH = 1
 	}
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: accentH}, d.brAccent)
+	fillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: accentH}, d.brAccent)
 
-	textColor := micDlgRGB(238, 240, 247)
-	mutedColor := micDlgRGB(154, 163, 186)
-	sectionColor := micDlgRGB(176, 184, 205)
+	textColor := rgb(238, 240, 247)
+	mutedColor := rgb(154, 163, 186)
+	sectionColor := rgb(176, 184, 205)
 
 	// Header
-	micDlgDrawText(hdc, d.fontTitle, textColor, "字幕输入设备", lay.title,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontTitle, textColor, "字幕输入设备", lay.title,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 
 	// Close button
 	closeFill := d.brBg
 	closeText := mutedColor
 	if d.pressed == micDlgHitClose {
 		closeFill = d.brSurfacePressed
-		closeText = micDlgRGB(255, 255, 255)
+		closeText = rgb(255, 255, 255)
 	} else if d.hover == micDlgHitClose {
 		closeFill = d.brSurfaceHover
-		closeText = micDlgRGB(255, 255, 255)
+		closeText = rgb(255, 255, 255)
 	}
-	micDlgRoundRect(hdc, lay.closeBtn, d.scale(8), closeFill, d.nullPen)
-	micDlgDrawText(hdc, d.fontBodyBold, closeText, "×", lay.closeBtn,
-		micDlgDTCenter|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTNoPrefix)
+	roundRectGDI(hdc, lay.closeBtn, d.scale(8), closeFill, d.nullPen)
+	drawTextGDI(hdc, d.fontBodyBold, closeText, "×", lay.closeBtn,
+		DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 
 	// Current selection
-	micDlgDrawText(hdc, d.fontSection, sectionColor, "当前字幕输入", lay.curLabel,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTNoPrefix)
-	micDlgRoundRect(hdc, lay.curBox, d.scale(10), d.brSurface, d.penBorder)
+	drawTextGDI(hdc, d.fontSection, sectionColor, "当前字幕输入", lay.curLabel,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
+	roundRectGDI(hdc, lay.curBox, d.scale(10), d.brSurface, d.penBorder)
 	curRect := RECT{
 		Left:   lay.curBox.Left + d.scale(14),
 		Top:    lay.curBox.Top,
@@ -803,11 +766,11 @@ func (d *subAudioDlgState) paintContent(hdc uintptr, rc RECT) {
 	if curName == "" {
 		curName = "系统声音（默认）"
 	}
-	micDlgDrawText(hdc, d.fontBodyBold, textColor, curName, curRect,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTEndEllipsis|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontBodyBold, textColor, curName, curRect,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 
 	// 指定程序声音开关行
-	micDlgRoundRect(hdc, lay.switchRow, d.scale(10), d.brSurface, d.penBorder)
+	roundRectGDI(hdc, lay.switchRow, d.scale(10), d.brSurface, d.penBorder)
 	labelColor := textColor
 	if !d.supported {
 		labelColor = mutedColor
@@ -822,8 +785,8 @@ func (d *subAudioDlgState) paintContent(hdc uintptr, rc RECT) {
 		Right:  labelRight,
 		Bottom: lay.switchRow.Bottom,
 	}
-	micDlgDrawText(hdc, d.fontBody, labelColor, "采集指定程序声音", labelRect,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTEndEllipsis|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontBody, labelColor, "采集指定程序声音", labelRect,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 	d.drawToggle(hdc, lay.switchBox, d.processOn && d.supported, d.supported)
 	if d.processOn && d.supported {
 		d.drawRefreshButton(hdc, lay.refreshBtn, textColor)
@@ -856,7 +819,7 @@ func (d *subAudioDlgState) paintContent(hdc uintptr, rc RECT) {
 		} else if d.hover == idx {
 			fill = d.brSurfaceHover
 		}
-		micDlgRoundRect(hdc, r, d.scale(10), fill, pen)
+		roundRectGDI(hdc, r, d.scale(10), fill, pen)
 
 		rowTextColor := textColor
 		if it.placeholder {
@@ -868,8 +831,8 @@ func (d *subAudioDlgState) paintContent(hdc uintptr, rc RECT) {
 			Right:  r.Right - d.scale(34),
 			Bottom: r.Bottom,
 		}
-		micDlgDrawText(hdc, d.fontBody, rowTextColor, it.label, labelRect,
-			micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTEndEllipsis|micDlgDTNoPrefix)
+		drawTextGDI(hdc, d.fontBody, rowTextColor, it.label, labelRect,
+			DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 
 		if idx == d.currentIdx {
 			dot := d.scale(8)
@@ -878,22 +841,22 @@ func (d *subAudioDlgState) paintContent(hdc uintptr, rc RECT) {
 			}
 			cx := r.Right - d.scale(20)
 			cy := (r.Top + r.Bottom) / 2
-			micDlgFillEllipseBrush(hdc, cx, cy, dot, dot, d.brAccent, d.nullPen)
+			fillEllipseBrush(hdc, cx, cy, dot, dot, d.brAccent, d.nullPen)
 		}
 	}
 
 	// Info / status line
 	infoText, infoColor := d.infoText()
-	micDlgDrawText(hdc, d.fontBody, infoColor, infoText, lay.info,
-		micDlgDTLeft|micDlgDTWordBreak|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontBody, infoColor, infoText, lay.info,
+		DT_LEFT|DT_WORDBREAK|DT_NOPREFIX)
 
 	// Footer hint
 	hintText := "↑/↓ 选择 · Enter 保存 · Esc 关闭 · 点击选项/开关/刷新"
 	if d.maxScroll() > 0 {
 		hintText = "滚轮翻页 · " + hintText
 	}
-	micDlgDrawText(hdc, d.fontSmall, mutedColor, hintText, lay.hint,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTEndEllipsis|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontSmall, mutedColor, hintText, lay.hint,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 }
 
 // ---- Interaction ----
@@ -937,7 +900,7 @@ func (d *subAudioDlgState) applyItem(idx int) {
 	if d.hwnd == 0 {
 		return
 	}
-	timerID, _, _ := procMicDlgSetTimer.Call(d.hwnd, subAudioDlgTimerID, subAudioDlgTimerCloseMs, 0)
+	timerID, _, _ := procSetTimer.Call(d.hwnd, subAudioDlgTimerID, subAudioDlgTimerCloseMs, 0)
 	if timerID != 0 {
 		d.closeTimerOn = true
 		return
@@ -1028,17 +991,17 @@ func (d *subAudioDlgState) refreshPrograms() {
 func (d *subAudioDlgState) handleKey(vk uintptr, lParam uintptr) bool {
 	repeat := lParam&(1<<30) != 0
 	switch vk {
-	case micDlgVKEscape:
+	case VK_ESCAPE:
 		if !repeat {
 			procDestroyWindow.Call(d.hwnd)
 		}
 		return true
-	case micDlgVKReturn:
+	case VK_RETURN:
 		if !repeat && d.selected >= 0 && d.selected < len(d.entries) {
 			d.applyItem(d.selected)
 		}
 		return true
-	case micDlgVKUp:
+	case VK_UP:
 		if len(d.entries) > 0 {
 			if d.selected > 0 {
 				d.selected--
@@ -1049,7 +1012,7 @@ func (d *subAudioDlgState) handleKey(vk uintptr, lParam uintptr) bool {
 			d.invalidate()
 		}
 		return true
-	case micDlgVKDown:
+	case VK_DOWN:
 		if len(d.entries) > 0 {
 			if d.selected < len(d.entries)-1 {
 				d.selected++
@@ -1060,21 +1023,21 @@ func (d *subAudioDlgState) handleKey(vk uintptr, lParam uintptr) bool {
 			d.invalidate()
 		}
 		return true
-	case micDlgVKHome:
+	case VK_HOME:
 		if len(d.entries) > 0 {
 			d.selected = 0
 			d.ensureSelectedVisible()
 			d.invalidate()
 		}
 		return true
-	case micDlgVKEnd:
+	case VK_END:
 		if len(d.entries) > 0 {
 			d.selected = len(d.entries) - 1
 			d.ensureSelectedVisible()
 			d.invalidate()
 		}
 		return true
-	case micDlgVKPrior:
+	case VK_PRIOR:
 		if len(d.entries) > 0 {
 			d.selected -= int(d.visibleRowCount())
 			if d.selected < 0 {
@@ -1084,7 +1047,7 @@ func (d *subAudioDlgState) handleKey(vk uintptr, lParam uintptr) bool {
 			d.invalidate()
 		}
 		return true
-	case micDlgVKNext:
+	case VK_NEXT:
 		if len(d.entries) > 0 {
 			d.selected += int(d.visibleRowCount())
 			if d.selected >= len(d.entries) {
@@ -1104,7 +1067,7 @@ func (a *App) showSubtitleAudioDialog() {
 		return
 	}
 	if activeSubAudioDialog != nil {
-		micDlgActivateWindow(activeSubAudioDialog.hwnd)
+		activateDialogWindow(activeSubAudioDialog.hwnd)
 		return
 	}
 
@@ -1119,7 +1082,7 @@ func (a *App) showSubtitleAudioDialog() {
 
 	d := newSubAudioDlgState(a)
 	lay := d.subLayout()
-	work := micDlgWorkArea()
+	work := workAreaAtCursor()
 	x := work.Left + (work.Right-work.Left-lay.w)/2
 	y := work.Top + (work.Bottom-work.Top-lay.h)/2
 	if x < work.Left {
@@ -1129,13 +1092,13 @@ func (a *App) showSubtitleAudioDialog() {
 		y = work.Top
 	}
 
-	cls := micDlgUTF16Ptr(subAudioDlgWindowClass)
-	title := micDlgUTF16Ptr("豆包语音输入 - 字幕输入设备")
+	cls := utf16Ptr(subAudioDlgWindowClass)
+	title := utf16Ptr("豆包语音输入 - 字幕输入设备")
 	hwnd, _, callErr := procCreateWindowExW.Call(
-		uintptr(micDlgWSExToolWin),
+		uintptr(WS_EX_TOOLWINDOW),
 		uintptr(unsafe.Pointer(cls)),
 		uintptr(unsafe.Pointer(title)),
-		uintptr(micDlgWSPopup),
+		uintptr(WS_POPUP),
 		uintptr(x), uintptr(y), uintptr(lay.w), uintptr(lay.h),
 		0, 0, instance, 0,
 	)
@@ -1148,7 +1111,7 @@ func (a *App) showSubtitleAudioDialog() {
 	d.hwnd = hwnd
 	activeSubAudioDialog = d
 	d.applyWindowShape()
-	micDlgActivateWindow(hwnd)
+	activateDialogWindow(hwnd)
 	procInvalidateRect.Call(hwnd, 0, 0)
 
 	// Modal loop on the UI thread while the dialog is open.
@@ -1194,7 +1157,7 @@ func subAudioDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 	}
 
 	switch msg {
-	case micDlgWMPaint:
+	case WM_PAINT:
 		var ps PAINTSTRUCT
 		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		if hdc != 0 {
@@ -1203,52 +1166,52 @@ func subAudioDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 		}
 		return 0
 
-	case micDlgWMEraseBkgnd:
+	case WM_ERASEBKGND:
 		return 1
 
-	case micDlgWMNCHitTest:
-		x, y := micDlgPointFromLParam(lParam)
+	case WM_NCHITTEST:
+		x, y := pointFromLParam(lParam)
 		pt := POINT{X: x, Y: y}
-		procMicDlgScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+		procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
 		lay := d.subLayout()
-		if pt.Y >= 0 && pt.Y < d.scale(58) && !micDlgContains(lay.closeBtn, pt.X, pt.Y) {
-			return micDlgHTCaption
+		if pt.Y >= 0 && pt.Y < d.scale(58) && !rectContains(lay.closeBtn, pt.X, pt.Y) {
+			return HTCAPTION
 		}
-		return micDlgHTClient
+		return HTCLIENT
 
-	case micDlgWMSetCursor:
-		if uint32(lParam&0xffff) == micDlgHTClient {
+	case WM_SETCURSOR:
+		if uint32(lParam&0xffff) == HTCLIENT {
 			var pt POINT
 			procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-			procMicDlgScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+			procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
 			cur := d.cursorArrow
 			if d.hitTest(pt.X, pt.Y) != micDlgHitNone {
 				cur = d.cursorHand
 			}
 			if cur != 0 {
-				procMicDlgSetCursor.Call(cur)
+				procSetCursor.Call(cur)
 			}
 			return 1
 		}
 
-	case micDlgWMMouseMove:
-		x, y := micDlgPointFromLParam(lParam)
+	case WM_MOUSEMOVE:
+		x, y := pointFromLParam(lParam)
 		hit := d.hitTest(x, y)
 		if hit != d.hover {
 			d.hover = hit
 			d.invalidate()
 		}
 		if !d.tracking {
-			var tme micDlgTrackMouseData
+			var tme trackMouseEventData
 			tme.CbSize = uint32(unsafe.Sizeof(tme))
-			tme.DwFlags = micDlgTMELeave
+			tme.DwFlags = TME_LEAVE
 			tme.HwndTrack = hwnd
-			procMicDlgTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			d.tracking = true
 		}
 		return 0
 
-	case micDlgWMMouseLeave:
+	case WM_MOUSELEAVE:
 		d.tracking = false
 		if d.hover != micDlgHitNone {
 			d.hover = micDlgHitNone
@@ -1256,8 +1219,8 @@ func subAudioDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 		}
 		return 0
 
-	case micDlgWMLButtonDown:
-		x, y := micDlgPointFromLParam(lParam)
+	case WM_LBUTTONDOWN:
+		x, y := pointFromLParam(lParam)
 		hit := d.hitTest(x, y)
 		if hit != micDlgHitNone {
 			d.pressed = hit
@@ -1265,13 +1228,13 @@ func subAudioDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 				procSetCapture.Call(hwnd)
 				d.captured = true
 			}
-			procMicDlgSetFocus.Call(hwnd)
+			procSetFocus.Call(hwnd)
 			d.invalidate()
 		}
 		return 0
 
-	case micDlgWMLButtonUp:
-		x, y := micDlgPointFromLParam(lParam)
+	case WM_LBUTTONUP:
+		x, y := pointFromLParam(lParam)
 		hit := d.hitTest(x, y)
 		p := d.pressed
 		d.pressed = micDlgHitNone
@@ -1296,13 +1259,13 @@ func subAudioDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 		d.invalidate()
 		return 0
 
-	case micDlgWMCaptureChange:
+	case WM_CAPTURECHANGED:
 		d.pressed = micDlgHitNone
 		d.captured = false
 		d.invalidate()
 		return 0
 
-	case micDlgWMMouseWheel:
+	case WM_MOUSEWHEEL:
 		if d.maxScroll() > 0 {
 			delta := int32(int16(uint16((wParam >> 16) & 0xffff)))
 			if delta > 0 {
@@ -1315,29 +1278,29 @@ func subAudioDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 		}
 		return 0
 
-	case micDlgWMKeyDown, micDlgWMSysKeyDown:
+	case WM_KEYDOWN, WM_SYSKEYDOWN:
 		if d.handleKey(uintptr(wParam), lParam) {
 			return 0
 		}
 
-	case micDlgWMChar, micDlgWMSysChar:
+	case WM_CHAR, WM_SYSCHAR:
 		return 0
 
-	case micDlgWMClose:
+	case WM_CLOSE:
 		procDestroyWindow.Call(hwnd)
 		return 0
 
-	case micDlgWMTimer:
+	case WM_TIMER:
 		if wParam == subAudioDlgTimerID {
 			if d.closeTimerOn {
-				procMicDlgKillTimer.Call(hwnd, subAudioDlgTimerID)
+				procKillTimer.Call(hwnd, subAudioDlgTimerID)
 				d.closeTimerOn = false
 			}
 			procDestroyWindow.Call(hwnd)
 		}
 		return 0
 
-	case micDlgWMDPICHanged:
+	case WM_DPICHANGED:
 		dpi := int(wParam & 0xffff)
 		if dpi >= 96 {
 			d.dpi = dpi
@@ -1348,7 +1311,7 @@ func subAudioDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 			d.createPens()
 			d.applyWindowShape()
 			lay := d.subLayout()
-			work := micDlgWorkArea()
+			work := workAreaAtCursor()
 			x := work.Left + (work.Right-work.Left-lay.w)/2
 			y := work.Top + (work.Bottom-work.Top-lay.h)/2
 			if x < work.Left {
@@ -1361,13 +1324,13 @@ func subAudioDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintpt
 				hwnd, 0,
 				uintptr(x), uintptr(y),
 				uintptr(lay.w), uintptr(lay.h),
-				uintptr(micDlgSWPNoZOrder|micDlgSWPNoAct),
+				uintptr(SWP_NOZORDER|SWP_NOACTIVATE),
 			)
 			d.invalidate()
 		}
 		return 0
 
-	case micDlgWMDestroy:
+	case WM_DESTROY:
 		d.cleanup()
 		if activeSubAudioDialog == d {
 			activeSubAudioDialog = nil

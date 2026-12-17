@@ -396,7 +396,7 @@ func TestFloatingBallSettingsLayoutAndHit(t *testing.T) {
 	for _, dpi := range []int{96, 120, 144, 192} {
 		s := &settingsState{dpi: dpi, page: settingsPageMain, audioCurrentIdx: -1}
 		lay := s.layout()
-		if lay.w != settingsScale(dpi, 520) || lay.h != settingsScale(dpi, 710) {
+		if lay.w != scaleDPI(dpi, 520) || lay.h != scaleDPI(dpi, 710) {
 			t.Fatalf("dpi %d: settings size changed to %dx%d", dpi, lay.w, lay.h)
 		}
 		if lay.ballLbl.Right <= lay.ballLbl.Left || lay.ballDesc.Right <= lay.ballDesc.Left ||

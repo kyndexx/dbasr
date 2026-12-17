@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
-	"unicode/utf16"
 	"unsafe"
 
 	"online_asr_go/internal/platform/windows/mic"
@@ -16,104 +15,22 @@ import (
 )
 
 const (
-	micDlgWindowClass     = "DoubaoIMEMicSettingsWindow"
-	micDlgMaxVisibleRows  = 8
-	micDlgTimerID         = 1
-	micDlgTimerCloseMs    = 420
-	micDlgClassAlready    = 1410
-	micDlgTimerNone       = 0
-	micDlgHitNone         = -3
-	micDlgHitClose        = -2
-	micDlgHTClient        = 1
-	micDlgHTCaption       = 2
-	micDlgStatusNeutral   = 0
-	micDlgStatusSuccess   = 1
-	micDlgStatusError     = 2
-	micDlgIDCArrow        = 32512
-	micDlgIDCHand         = 32649
-	micDlgTMELeave        = 0x0002
-	micDlgVKEscape        = 0x1B
-	micDlgVKReturn        = 0x0D
-	micDlgVKUp            = 0x26
-	micDlgVKDown          = 0x28
-	micDlgVKHome          = 0x24
-	micDlgVKEnd           = 0x23
-	micDlgVKPrior         = 0x21
-	micDlgVKNext          = 0x22
-	micDlgWSPopup         = 0x80000000
-	micDlgWSExToolWin     = 0x00000080
-	micDlgSWShow          = 5
-	micDlgSWPNoSize       = 0x0001
-	micDlgSWPNoMove       = 0x0002
-	micDlgSWPNoZOrder     = 0x0004
-	micDlgSWPNoAct        = 0x0010
-	micDlgMonDefault      = 2
-	micDlgMonPrimary      = 1
-	micDlgNullPenStock    = 8
-	micDlgSRCCOPY         = 0x00CC0020
-	micDlgTransparent     = 1
-	micDlgDTLeft          = 0x00000000
-	micDlgDTCenter        = 0x00000001
-	micDlgDTRight         = 0x00000002
-	micDlgDTVCenter       = 0x00000004
-	micDlgDTWordBreak     = 0x00000010
-	micDlgDTSingleLine    = 0x00000020
-	micDlgDTEndEllipsis   = 0x00008000
-	micDlgDTNoPrefix      = 0x00000800
-	micDlgPS_SOLID        = 0
-	micDlgCSVRedraw       = 1
-	micDlgCSHRedraw       = 2
-	micDlgCharsetGB2312   = 134
-	micDlgFontQuality     = 5
-	micDlgWMClose         = 0x0010
-	micDlgWMPaint         = 0x000F
-	micDlgWMEraseBkgnd    = 0x0014
-	micDlgWMSetCursor     = 0x0020
-	micDlgWMNCHitTest     = 0x0084
-	micDlgWMKeyDown       = 0x0100
-	micDlgWMChar          = 0x0102
-	micDlgWMSysKeyDown    = 0x0104
-	micDlgWMSysChar       = 0x0106
-	micDlgWMTimer         = 0x0113
-	micDlgWMMouseMove     = 0x0200
-	micDlgWMLButtonDown   = 0x0201
-	micDlgWMLButtonUp     = 0x0202
-	micDlgWMMouseWheel    = 0x020A
-	micDlgWMCaptureChange = 0x0215
-	micDlgWMMouseLeave    = 0x02A3
-	micDlgWMDPICHanged    = 0x02E0
-	micDlgWMDestroy       = 0x0002
+	micDlgWindowClass    = "DoubaoIMEMicSettingsWindow"
+	micDlgMaxVisibleRows = 8
+	micDlgTimerID        = 1
+	micDlgTimerCloseMs   = 420
+	micDlgHitNone        = -3
+	micDlgHitClose       = -2
+	micDlgStatusNeutral  = 0
+	micDlgStatusSuccess  = 1
+	micDlgStatusError    = 2
 )
 
 var (
-	micDlgUser32   = syscall.NewLazyDLL("user32.dll")
-	micDlgGdi32    = syscall.NewLazyDLL("gdi32.dll")
-	micDlgKernel32 = syscall.NewLazyDLL("kernel32.dll")
-
-	procMicDlgLoadCursorW        = micDlgUser32.NewProc("LoadCursorW")
-	procMicDlgSetCursor          = micDlgUser32.NewProc("SetCursor")
-	procMicDlgSetFocus           = micDlgUser32.NewProc("SetFocus")
-	procMicDlgScreenToClient     = micDlgUser32.NewProc("ScreenToClient")
-	procMicDlgTrackMouseEvent    = micDlgUser32.NewProc("TrackMouseEvent")
-	procMicDlgGetWindowThreadPID = micDlgUser32.NewProc("GetWindowThreadProcessId")
-	procMicDlgAttachThreadInput  = micDlgUser32.NewProc("AttachThreadInput")
-	procMicDlgSetTimer           = micDlgUser32.NewProc("SetTimer")
-	procMicDlgKillTimer          = micDlgUser32.NewProc("KillTimer")
-	procMicDlgGetCurrentThreadID = micDlgKernel32.NewProc("GetCurrentThreadId")
-	procMicDlgRoundRect          = micDlgGdi32.NewProc("RoundRect")
-	procMicDlgCreatePen          = micDlgGdi32.NewProc("CreatePen")
-
 	micDlgWndProcAddr     uintptr
 	micDlgClassRegistered bool
 	activeMicDialog       *micDlgState
 )
-
-type micDlgTrackMouseData struct {
-	CbSize    uint32
-	DwFlags   uint32
-	HwndTrack uintptr
-	HoverTime uint32
-}
 
 type micDlgItem struct {
 	id    uint32
@@ -188,109 +105,8 @@ type micDlgState struct {
 	closeTimerOn bool
 }
 
-func micDlgScale(dpi int, v int32) int32 {
-	if dpi < 96 {
-		dpi = 96
-	}
-	return int32(float64(v)*float64(dpi)/96.0 + 0.5)
-}
-
 func (d *micDlgState) scale(v int32) int32 {
-	return micDlgScale(d.dpi, v)
-}
-
-func micDlgRGB(r, g, b byte) uintptr {
-	return uintptr(r) | uintptr(g)<<8 | uintptr(b)<<16
-}
-
-func micDlgUTF16Ptr(s string) *uint16 {
-	p, err := syscall.UTF16PtrFromString(s)
-	if err != nil {
-		return nil
-	}
-	return p
-}
-
-func micDlgContains(r RECT, x, y int32) bool {
-	return x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom
-}
-
-func micDlgPointFromLParam(lParam uintptr) (int32, int32) {
-	x := int32(int16(uint16(lParam & 0xffff)))
-	y := int32(int16(uint16((lParam >> 16) & 0xffff)))
-	return x, y
-}
-
-func micDlgFillRectBrush(hdc uintptr, r RECT, brush uintptr) {
-	if hdc == 0 || brush == 0 || r.Right <= r.Left || r.Bottom <= r.Top {
-		return
-	}
-	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&r)), brush)
-}
-
-func micDlgRoundRect(hdc uintptr, r RECT, radius int32, brush, pen uintptr) {
-	if hdc == 0 || r.Right <= r.Left || r.Bottom <= r.Top || brush == 0 {
-		return
-	}
-	oldBrush, _, _ := procSelectObject.Call(hdc, brush)
-	var oldPen uintptr
-	if pen != 0 {
-		oldPen, _, _ = procSelectObject.Call(hdc, pen)
-	}
-	d := uintptr(radius * 2)
-	procMicDlgRoundRect.Call(
-		hdc,
-		uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom),
-		d, d,
-	)
-	if oldBrush != 0 {
-		procSelectObject.Call(hdc, oldBrush)
-	}
-	if oldPen != 0 {
-		procSelectObject.Call(hdc, oldPen)
-	}
-}
-
-func micDlgFillEllipseBrush(hdc uintptr, cx, cy, dx, dy int32, brush, nullPen uintptr) {
-	if hdc == 0 || brush == 0 || dx <= 0 || dy <= 0 {
-		return
-	}
-	r := RECT{Left: cx - dx/2, Top: cy - dy/2, Right: cx - dx/2 + dx, Bottom: cy - dy/2 + dy}
-	oldBrush, _, _ := procSelectObject.Call(hdc, brush)
-	var oldPen uintptr
-	if nullPen != 0 {
-		oldPen, _, _ = procSelectObject.Call(hdc, nullPen)
-	}
-	procEllipse.Call(hdc, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right), uintptr(r.Bottom))
-	if oldBrush != 0 {
-		procSelectObject.Call(hdc, oldBrush)
-	}
-	if oldPen != 0 {
-		procSelectObject.Call(hdc, oldPen)
-	}
-}
-
-func micDlgDrawTextUnits(hdc uintptr, text string, r RECT, flags uintptr) {
-	if hdc == 0 || text == "" {
-		return
-	}
-	u := utf16.Encode([]rune(text))
-	if len(u) == 0 {
-		return
-	}
-	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(&u[0])), uintptr(len(u)), uintptr(unsafe.Pointer(&r)), flags)
-}
-
-func micDlgDrawText(hdc, font, color uintptr, text string, r RECT, flags uintptr) {
-	if hdc == 0 || font == 0 || text == "" || r.Right <= r.Left {
-		return
-	}
-	old, _, _ := procSelectObject.Call(hdc, font)
-	procSetTextColor.Call(hdc, color)
-	micDlgDrawTextUnits(hdc, text, r, flags)
-	if old != 0 {
-		procSelectObject.Call(hdc, old)
-	}
+	return scaleDPI(d.dpi, v)
 }
 
 // ---- GDI resources ----
@@ -305,15 +121,15 @@ func (d *micDlgState) addBrush(color uintptr) uintptr {
 
 func (d *micDlgState) initPalette() {
 	if d.nullPen == 0 {
-		d.nullPen, _, _ = procGetStockObject.Call(micDlgNullPenStock)
+		d.nullPen, _, _ = procGetStockObject.Call(NULL_PEN)
 	}
-	d.brBg = d.addBrush(micDlgRGB(24, 27, 37))             // #181B25
-	d.brSurface = d.addBrush(micDlgRGB(32, 36, 52))        // #202434
-	d.brSurfaceHover = d.addBrush(micDlgRGB(40, 45, 65))   // #282D41
-	d.brSurfacePressed = d.addBrush(micDlgRGB(46, 52, 75)) // #2E344B
-	d.brSelected = d.addBrush(micDlgRGB(47, 44, 82))       // #2F2C52
-	d.brBorder = d.addBrush(micDlgRGB(52, 59, 82))         // #343B52
-	d.brAccent = d.addBrush(micDlgRGB(158, 140, 255))      // #9E8CFF
+	d.brBg = d.addBrush(rgb(24, 27, 37))             // #181B25
+	d.brSurface = d.addBrush(rgb(32, 36, 52))        // #202434
+	d.brSurfaceHover = d.addBrush(rgb(40, 45, 65))   // #282D41
+	d.brSurfacePressed = d.addBrush(rgb(46, 52, 75)) // #2E344B
+	d.brSelected = d.addBrush(rgb(47, 44, 82))       // #2F2C52
+	d.brBorder = d.addBrush(rgb(52, 59, 82))         // #343B52
+	d.brAccent = d.addBrush(rgb(158, 140, 255))      // #9E8CFF
 }
 
 func (d *micDlgState) addPen(width int32, color uintptr) uintptr {
@@ -321,7 +137,7 @@ func (d *micDlgState) addPen(width int32, color uintptr) uintptr {
 	if w < 1 {
 		w = 1
 	}
-	h, _, _ := procMicDlgCreatePen.Call(uintptr(micDlgPS_SOLID), uintptr(w), color)
+	h, _, _ := procCreatePen.Call(uintptr(PS_SOLID), uintptr(w), color)
 	if h != 0 {
 		d.pens = append(d.pens, h)
 	}
@@ -329,8 +145,8 @@ func (d *micDlgState) addPen(width int32, color uintptr) uintptr {
 }
 
 func (d *micDlgState) createPens() {
-	d.penBorder = d.addPen(1, micDlgRGB(52, 59, 82))
-	d.penAccent = d.addPen(1, micDlgRGB(158, 140, 255))
+	d.penBorder = d.addPen(1, rgb(52, 59, 82))
+	d.penAccent = d.addPen(1, rgb(158, 140, 255))
 }
 
 func (d *micDlgState) deletePens() {
@@ -345,10 +161,10 @@ func (d *micDlgState) deletePens() {
 }
 
 func (d *micDlgState) createFont(px int32, weight uintptr, face string) uintptr {
-	name := micDlgUTF16Ptr(face)
+	name := utf16Ptr(face)
 	f, _, _ := procCreateFontW.Call(
 		uintptr(-d.scale(px)), 0, 0, 0, weight, 0, 0, 0,
-		uintptr(micDlgCharsetGB2312), 0, 0, uintptr(micDlgFontQuality), 0,
+		uintptr(GB2312_CHARSET), 0, 0, uintptr(CLEARTYPE_QUALITY), 0,
 		uintptr(unsafe.Pointer(name)),
 	)
 	if f != 0 {
@@ -430,7 +246,7 @@ func (d *micDlgState) ensureBackBuffer(hdc uintptr, w, h int32) uintptr {
 
 func (d *micDlgState) cleanup() {
 	if d.closeTimerOn && d.hwnd != 0 {
-		procMicDlgKillTimer.Call(d.hwnd, micDlgTimerID)
+		procKillTimer.Call(d.hwnd, micDlgTimerID)
 		d.closeTimerOn = false
 	}
 	d.releaseBackBuffer()
@@ -544,7 +360,7 @@ func (d *micDlgState) rowRect(lay micDlgLayout, idx int) (RECT, bool) {
 
 func (d *micDlgState) hitTest(x, y int32) int {
 	lay := d.layout()
-	if micDlgContains(lay.closeBtn, x, y) {
+	if rectContains(lay.closeBtn, x, y) {
 		return micDlgHitClose
 	}
 	start := d.scroll
@@ -553,7 +369,7 @@ func (d *micDlgState) hitTest(x, y int32) int {
 		end = len(d.items)
 	}
 	for i := start; i < end; i++ {
-		if r, ok := d.rowRect(lay, i); ok && micDlgContains(r, x, y) {
+		if r, ok := d.rowRect(lay, i); ok && rectContains(r, x, y) {
 			return i
 		}
 	}
@@ -590,9 +406,9 @@ func newMicDlgState(a *App) *micDlgState {
 	d.initPalette()
 	d.createFonts()
 	d.createPens()
-	arrow, _, _ := procMicDlgLoadCursorW.Call(0, uintptr(micDlgIDCArrow))
+	arrow, _, _ := procLoadCursorW.Call(0, uintptr(IDC_ARROW))
 	d.cursorArrow = arrow
-	hand, _, _ := procMicDlgLoadCursorW.Call(0, uintptr(micDlgIDCHand))
+	hand, _, _ := procLoadCursorW.Call(0, uintptr(IDC_HAND))
 	d.cursorHand = hand
 
 	devices, err := mic.ListDevices()
@@ -660,7 +476,7 @@ func (d *micDlgState) paint(hdc uintptr) {
 		return
 	}
 	d.paintContent(memDC, rc)
-	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, uintptr(micDlgSRCCOPY))
+	procBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, uintptr(SRCCOPY))
 }
 
 func (d *micDlgState) paintContent(hdc uintptr, rc RECT) {
@@ -668,58 +484,58 @@ func (d *micDlgState) paintContent(hdc uintptr, rc RECT) {
 	h := rc.Bottom - rc.Top
 	lay := d.layout()
 
-	procSetBkMode.Call(hdc, uintptr(micDlgTransparent))
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: h}, d.brBg)
+	procSetBkMode.Call(hdc, uintptr(TRANSPARENT))
+	fillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: h}, d.brBg)
 
 	bw := d.scale(1)
 	if bw < 1 {
 		bw = 1
 	}
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: bw}, d.brBorder)
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: h - bw, Right: w, Bottom: h}, d.brBorder)
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: bw, Bottom: h}, d.brBorder)
-	micDlgFillRectBrush(hdc, RECT{Left: w - bw, Top: 0, Right: w, Bottom: h}, d.brBorder)
+	fillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: bw}, d.brBorder)
+	fillRectBrush(hdc, RECT{Left: 0, Top: h - bw, Right: w, Bottom: h}, d.brBorder)
+	fillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: bw, Bottom: h}, d.brBorder)
+	fillRectBrush(hdc, RECT{Left: w - bw, Top: 0, Right: w, Bottom: h}, d.brBorder)
 
 	accentH := d.scale(3)
 	if accentH < 1 {
 		accentH = 1
 	}
-	micDlgFillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: accentH}, d.brAccent)
+	fillRectBrush(hdc, RECT{Left: 0, Top: 0, Right: w, Bottom: accentH}, d.brAccent)
 
-	textColor := micDlgRGB(238, 240, 247)
-	mutedColor := micDlgRGB(154, 163, 186)
-	sectionColor := micDlgRGB(176, 184, 205)
+	textColor := rgb(238, 240, 247)
+	mutedColor := rgb(154, 163, 186)
+	sectionColor := rgb(176, 184, 205)
 
 	// Header
-	micDlgDrawText(hdc, d.fontTitle, textColor, "麦克风输入", lay.title,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontTitle, textColor, "麦克风输入", lay.title,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 
 	// Close button
 	closeFill := d.brBg
 	closeText := mutedColor
 	if d.pressed == micDlgHitClose {
 		closeFill = d.brSurfacePressed
-		closeText = micDlgRGB(255, 255, 255)
+		closeText = rgb(255, 255, 255)
 	} else if d.hover == micDlgHitClose {
 		closeFill = d.brSurfaceHover
-		closeText = micDlgRGB(255, 255, 255)
+		closeText = rgb(255, 255, 255)
 	}
-	micDlgRoundRect(hdc, lay.closeBtn, d.scale(8), closeFill, d.nullPen)
-	micDlgDrawText(hdc, d.fontBodyBold, closeText, "×", lay.closeBtn,
-		micDlgDTCenter|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTNoPrefix)
+	roundRectGDI(hdc, lay.closeBtn, d.scale(8), closeFill, d.nullPen)
+	drawTextGDI(hdc, d.fontBodyBold, closeText, "×", lay.closeBtn,
+		DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 
 	// Current selection
-	micDlgDrawText(hdc, d.fontSection, sectionColor, "当前麦克风", lay.curLabel,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTNoPrefix)
-	micDlgRoundRect(hdc, lay.curBox, d.scale(10), d.brSurface, d.penBorder)
+	drawTextGDI(hdc, d.fontSection, sectionColor, "当前麦克风", lay.curLabel,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
+	roundRectGDI(hdc, lay.curBox, d.scale(10), d.brSurface, d.penBorder)
 	curRect := RECT{
 		Left:   lay.curBox.Left + d.scale(14),
 		Top:    lay.curBox.Top,
 		Right:  lay.curBox.Right - d.scale(14),
 		Bottom: lay.curBox.Bottom,
 	}
-	micDlgDrawText(hdc, d.fontBodyBold, textColor, d.currentName, curRect,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTEndEllipsis|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontBodyBold, textColor, d.currentName, curRect,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 
 	// Device rows
 	vis := int(d.visibleRowCount())
@@ -748,7 +564,7 @@ func (d *micDlgState) paintContent(hdc uintptr, rc RECT) {
 		} else if d.hover == idx {
 			fill = d.brSurfaceHover
 		}
-		micDlgRoundRect(hdc, r, d.scale(10), fill, pen)
+		roundRectGDI(hdc, r, d.scale(10), fill, pen)
 
 		labelRect := RECT{
 			Left:   r.Left + d.scale(14),
@@ -756,8 +572,8 @@ func (d *micDlgState) paintContent(hdc uintptr, rc RECT) {
 			Right:  r.Right - d.scale(34),
 			Bottom: r.Bottom,
 		}
-		micDlgDrawText(hdc, d.fontBody, textColor, it.label, labelRect,
-			micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTEndEllipsis|micDlgDTNoPrefix)
+		drawTextGDI(hdc, d.fontBody, textColor, it.label, labelRect,
+			DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 
 		if it.id == d.currentID {
 			dot := d.scale(8)
@@ -766,7 +582,7 @@ func (d *micDlgState) paintContent(hdc uintptr, rc RECT) {
 			}
 			cx := r.Right - d.scale(20)
 			cy := (r.Top + r.Bottom) / 2
-			micDlgFillEllipseBrush(hdc, cx, cy, dot, dot, d.brAccent, d.nullPen)
+			fillEllipseBrush(hdc, cx, cy, dot, dot, d.brAccent, d.nullPen)
 		}
 	}
 
@@ -777,29 +593,29 @@ func (d *micDlgState) paintContent(hdc uintptr, rc RECT) {
 		infoText = d.status
 		switch d.statusLevel {
 		case micDlgStatusSuccess:
-			infoColor = micDlgRGB(61, 220, 151)
+			infoColor = rgb(61, 220, 151)
 		case micDlgStatusError:
-			infoColor = micDlgRGB(255, 107, 107)
+			infoColor = rgb(255, 107, 107)
 		}
 	} else if d.devicesErr != nil {
 		infoText = "枚举麦克风失败：" + d.devicesErr.Error()
-		infoColor = micDlgRGB(255, 107, 107)
+		infoColor = rgb(255, 107, 107)
 	} else if len(d.devices) == 0 {
 		infoText = "未检测到麦克风输入设备；可选择“系统默认”或检查系统录音权限。"
-		infoColor = micDlgRGB(255, 107, 107)
+		infoColor = rgb(255, 107, 107)
 	} else {
 		infoText = "选择后立即生效，设置保存在注册表中，不写入文件。"
 	}
-	micDlgDrawText(hdc, d.fontBody, infoColor, infoText, lay.info,
-		micDlgDTLeft|micDlgDTWordBreak|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontBody, infoColor, infoText, lay.info,
+		DT_LEFT|DT_WORDBREAK|DT_NOPREFIX)
 
 	// Footer hint
 	hintText := "↑/↓ 选择 · Enter 保存 · Esc 关闭 · 点击选项直接生效"
 	if d.maxScroll() > 0 {
 		hintText = "滚轮翻页 · " + hintText
 	}
-	micDlgDrawText(hdc, d.fontSmall, mutedColor, hintText, lay.hint,
-		micDlgDTLeft|micDlgDTSingleLine|micDlgDTVCenter|micDlgDTEndEllipsis|micDlgDTNoPrefix)
+	drawTextGDI(hdc, d.fontSmall, mutedColor, hintText, lay.hint,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 }
 
 // ---- Interaction ----
@@ -830,7 +646,7 @@ func (d *micDlgState) applyItem(idx int) {
 	if d.hwnd == 0 {
 		return
 	}
-	timerID, _, _ := procMicDlgSetTimer.Call(d.hwnd, micDlgTimerID, micDlgTimerCloseMs, 0)
+	timerID, _, _ := procSetTimer.Call(d.hwnd, micDlgTimerID, micDlgTimerCloseMs, 0)
 	if timerID != 0 {
 		d.closeTimerOn = true
 		return
@@ -841,17 +657,17 @@ func (d *micDlgState) applyItem(idx int) {
 func (d *micDlgState) handleKey(vk uintptr, lParam uintptr) bool {
 	repeat := lParam&(1<<30) != 0
 	switch vk {
-	case micDlgVKEscape:
+	case VK_ESCAPE:
 		if !repeat {
 			procDestroyWindow.Call(d.hwnd)
 		}
 		return true
-	case micDlgVKReturn:
+	case VK_RETURN:
 		if !repeat && d.selected >= 0 && d.selected < len(d.items) {
 			d.applyItem(d.selected)
 		}
 		return true
-	case micDlgVKUp:
+	case VK_UP:
 		if len(d.items) > 0 {
 			if d.selected > 0 {
 				d.selected--
@@ -862,7 +678,7 @@ func (d *micDlgState) handleKey(vk uintptr, lParam uintptr) bool {
 			d.invalidate()
 		}
 		return true
-	case micDlgVKDown:
+	case VK_DOWN:
 		if len(d.items) > 0 {
 			if d.selected < len(d.items)-1 {
 				d.selected++
@@ -873,21 +689,21 @@ func (d *micDlgState) handleKey(vk uintptr, lParam uintptr) bool {
 			d.invalidate()
 		}
 		return true
-	case micDlgVKHome:
+	case VK_HOME:
 		if len(d.items) > 0 {
 			d.selected = 0
 			d.ensureSelectedVisible()
 			d.invalidate()
 		}
 		return true
-	case micDlgVKEnd:
+	case VK_END:
 		if len(d.items) > 0 {
 			d.selected = len(d.items) - 1
 			d.ensureSelectedVisible()
 			d.invalidate()
 		}
 		return true
-	case micDlgVKPrior:
+	case VK_PRIOR:
 		if len(d.items) > 0 {
 			d.selected -= int(d.visibleRowCount())
 			if d.selected < 0 {
@@ -897,7 +713,7 @@ func (d *micDlgState) handleKey(vk uintptr, lParam uintptr) bool {
 			d.invalidate()
 		}
 		return true
-	case micDlgVKNext:
+	case VK_NEXT:
 		if len(d.items) > 0 {
 			d.selected += int(d.visibleRowCount())
 			if d.selected >= len(d.items) {
@@ -920,11 +736,11 @@ func micDlgEnsureClass(instance uintptr) bool {
 	if micDlgWndProcAddr == 0 {
 		micDlgWndProcAddr = syscall.NewCallback(micDlgWndProc)
 	}
-	arrow, _, _ := procMicDlgLoadCursorW.Call(0, uintptr(micDlgIDCArrow))
-	className := micDlgUTF16Ptr(micDlgWindowClass)
+	arrow, _, _ := procLoadCursorW.Call(0, uintptr(IDC_ARROW))
+	className := utf16Ptr(micDlgWindowClass)
 	wc := WNDCLASSEX{
 		Size:       uint32(unsafe.Sizeof(WNDCLASSEX{})),
-		Style:      micDlgCSVRedraw | micDlgCSHRedraw,
+		Style:      CS_VREDRAW | CS_HREDRAW,
 		WndProc:    micDlgWndProcAddr,
 		Instance:   instance,
 		Cursor:     arrow,
@@ -936,7 +752,7 @@ func micDlgEnsureClass(instance uintptr) bool {
 		micDlgClassRegistered = true
 		return true
 	}
-	if errno, ok := callErr.(syscall.Errno); ok && errno == micDlgClassAlready {
+	if errno, ok := callErr.(syscall.Errno); ok && errno == ERROR_CLASS_ALREADY_EXISTS {
 		micDlgClassRegistered = true
 		return true
 	}
@@ -944,93 +760,9 @@ func micDlgEnsureClass(instance uintptr) bool {
 	return false
 }
 
-func micDlgWorkArea() RECT {
-	var work RECT
-	var mon uintptr
-	var pt POINT
-	if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok != 0 {
-		packed := uintptr(uint32(pt.X)) | uintptr(uint32(pt.Y))<<32
-		mon, _, _ = procMonitorFromPoint.Call(packed, uintptr(micDlgMonDefault))
-	}
-	if mon == 0 {
-		mon, _, _ = procMonitorFromWindow.Call(0, uintptr(micDlgMonPrimary))
-	}
-	if mon != 0 {
-		var mi MONITORINFO
-		mi.CbSize = uint32(unsafe.Sizeof(mi))
-		if ok, _, _ := procGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
-			work = mi.RcWork
-		}
-	}
-	if work.Right <= work.Left || work.Bottom <= work.Top {
-		sw := int32(getSystemMetrics(0))
-		sh := int32(getSystemMetrics(1))
-		work = RECT{Left: 0, Top: 0, Right: sw, Bottom: sh}
-	}
-	return work
-}
-
-func micDlgActivateWindow(hwnd uintptr) {
-	if hwnd == 0 {
-		return
-	}
-	procShowWindow.Call(hwnd, uintptr(micDlgSWShow))
-
-	curThread, _, _ := procMicDlgGetCurrentThreadID.Call()
-	fg, _, _ := procGetForegroundWindow.Call()
-	fgThread := uintptr(0)
-	if fg != 0 {
-		fgThread, _, _ = procMicDlgGetWindowThreadPID.Call(fg, 0)
-	}
-	attached := false
-	if fgThread != 0 && fgThread != curThread {
-		if ok, _, _ := procMicDlgAttachThreadInput.Call(curThread, fgThread, 1); ok != 0 {
-			attached = true
-		}
-	}
-	procSetForegroundWindow.Call(hwnd)
-	procMicDlgSetFocus.Call(hwnd)
-	if attached {
-		procMicDlgAttachThreadInput.Call(curThread, fgThread, 0)
-	}
-	if now, _, _ := procGetForegroundWindow.Call(); now != hwnd {
-		procSetWindowPos.Call(hwnd, ^uintptr(0), 0, 0, 0, 0,
-			uintptr(micDlgSWPNoMove|micDlgSWPNoSize))
-		procSetWindowPos.Call(hwnd, ^uintptr(1), 0, 0, 0, 0,
-			uintptr(micDlgSWPNoMove|micDlgSWPNoSize|micDlgSWPNoAct))
-	}
-}
-
 func (d *micDlgState) applyWindowShape() {
-	if d.hwnd == 0 {
-		return
-	}
-	if procDwmSetWindowAttribute.Find() == nil {
-		var pref int32 = DWMWCP_ROUND
-		if hr, _, _ := procDwmSetWindowAttribute.Call(
-			d.hwnd,
-			uintptr(DWMWA_WINDOW_CORNER_PREFERENCE),
-			uintptr(unsafe.Pointer(&pref)),
-			4,
-		); int32(hr) == 0 {
-			return
-		}
-	}
 	lay := d.layout()
-	diam := d.scale(14) * 2
-	if diam < 4 {
-		diam = 4
-	}
-	rgn, _, _ := procCreateRoundRectRgn.Call(
-		0, 0,
-		uintptr(lay.w+1), uintptr(lay.h+1),
-		uintptr(diam), uintptr(diam),
-	)
-	if rgn != 0 {
-		if r, _, _ := procSetWindowRgn.Call(d.hwnd, rgn, 1); r == 0 {
-			procDeleteObject.Call(rgn)
-		}
-	}
+	applyRoundedWindowShape(d.hwnd, lay.w, lay.h, d.dpi)
 }
 
 // showMicSettingsDialog 打开原生自绘的麦克风输入设备选择窗口。
@@ -1040,7 +772,7 @@ func (a *App) showMicSettingsDialog() {
 		return
 	}
 	if activeMicDialog != nil {
-		micDlgActivateWindow(activeMicDialog.hwnd)
+		activateDialogWindow(activeMicDialog.hwnd)
 		return
 	}
 
@@ -1055,7 +787,7 @@ func (a *App) showMicSettingsDialog() {
 
 	d := newMicDlgState(a)
 	lay := d.layout()
-	work := micDlgWorkArea()
+	work := workAreaAtCursor()
 	x := work.Left + (work.Right-work.Left-lay.w)/2
 	y := work.Top + (work.Bottom-work.Top-lay.h)/2
 	if x < work.Left {
@@ -1065,13 +797,13 @@ func (a *App) showMicSettingsDialog() {
 		y = work.Top
 	}
 
-	cls := micDlgUTF16Ptr(micDlgWindowClass)
-	title := micDlgUTF16Ptr("豆包语音输入 - 麦克风输入")
+	cls := utf16Ptr(micDlgWindowClass)
+	title := utf16Ptr("豆包语音输入 - 麦克风输入")
 	hwnd, _, callErr := procCreateWindowExW.Call(
-		uintptr(micDlgWSExToolWin),
+		uintptr(WS_EX_TOOLWINDOW),
 		uintptr(unsafe.Pointer(cls)),
 		uintptr(unsafe.Pointer(title)),
-		uintptr(micDlgWSPopup),
+		uintptr(WS_POPUP),
 		uintptr(x), uintptr(y), uintptr(lay.w), uintptr(lay.h),
 		0, 0, instance, 0,
 	)
@@ -1084,7 +816,7 @@ func (a *App) showMicSettingsDialog() {
 	d.hwnd = hwnd
 	activeMicDialog = d
 	d.applyWindowShape()
-	micDlgActivateWindow(hwnd)
+	activateDialogWindow(hwnd)
 	procInvalidateRect.Call(hwnd, 0, 0)
 
 	// Modal loop on the UI thread while the dialog is open.
@@ -1130,7 +862,7 @@ func micDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	}
 
 	switch msg {
-	case micDlgWMPaint:
+	case WM_PAINT:
 		var ps PAINTSTRUCT
 		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		if hdc != 0 {
@@ -1139,52 +871,52 @@ func micDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
-	case micDlgWMEraseBkgnd:
+	case WM_ERASEBKGND:
 		return 1
 
-	case micDlgWMNCHitTest:
-		x, y := micDlgPointFromLParam(lParam)
+	case WM_NCHITTEST:
+		x, y := pointFromLParam(lParam)
 		pt := POINT{X: x, Y: y}
-		procMicDlgScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+		procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
 		lay := d.layout()
-		if pt.Y >= 0 && pt.Y < d.scale(58) && !micDlgContains(lay.closeBtn, pt.X, pt.Y) {
-			return micDlgHTCaption
+		if pt.Y >= 0 && pt.Y < d.scale(58) && !rectContains(lay.closeBtn, pt.X, pt.Y) {
+			return HTCAPTION
 		}
-		return micDlgHTClient
+		return HTCLIENT
 
-	case micDlgWMSetCursor:
-		if uint32(lParam&0xffff) == micDlgHTClient {
+	case WM_SETCURSOR:
+		if uint32(lParam&0xffff) == HTCLIENT {
 			var pt POINT
 			procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-			procMicDlgScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+			procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
 			cur := d.cursorArrow
 			if d.hitTest(pt.X, pt.Y) != micDlgHitNone {
 				cur = d.cursorHand
 			}
 			if cur != 0 {
-				procMicDlgSetCursor.Call(cur)
+				procSetCursor.Call(cur)
 			}
 			return 1
 		}
 
-	case micDlgWMMouseMove:
-		x, y := micDlgPointFromLParam(lParam)
+	case WM_MOUSEMOVE:
+		x, y := pointFromLParam(lParam)
 		hit := d.hitTest(x, y)
 		if hit != d.hover {
 			d.hover = hit
 			d.invalidate()
 		}
 		if !d.tracking {
-			var tme micDlgTrackMouseData
+			var tme trackMouseEventData
 			tme.CbSize = uint32(unsafe.Sizeof(tme))
-			tme.DwFlags = micDlgTMELeave
+			tme.DwFlags = TME_LEAVE
 			tme.HwndTrack = hwnd
-			procMicDlgTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			d.tracking = true
 		}
 		return 0
 
-	case micDlgWMMouseLeave:
+	case WM_MOUSELEAVE:
 		d.tracking = false
 		if d.hover != micDlgHitNone {
 			d.hover = micDlgHitNone
@@ -1192,8 +924,8 @@ func micDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
-	case micDlgWMLButtonDown:
-		x, y := micDlgPointFromLParam(lParam)
+	case WM_LBUTTONDOWN:
+		x, y := pointFromLParam(lParam)
 		hit := d.hitTest(x, y)
 		if hit != micDlgHitNone {
 			d.pressed = hit
@@ -1201,13 +933,13 @@ func micDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				procSetCapture.Call(hwnd)
 				d.captured = true
 			}
-			procMicDlgSetFocus.Call(hwnd)
+			procSetFocus.Call(hwnd)
 			d.invalidate()
 		}
 		return 0
 
-	case micDlgWMLButtonUp:
-		x, y := micDlgPointFromLParam(lParam)
+	case WM_LBUTTONUP:
+		x, y := pointFromLParam(lParam)
 		hit := d.hitTest(x, y)
 		p := d.pressed
 		d.pressed = micDlgHitNone
@@ -1227,13 +959,13 @@ func micDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		d.invalidate()
 		return 0
 
-	case micDlgWMCaptureChange:
+	case WM_CAPTURECHANGED:
 		d.pressed = micDlgHitNone
 		d.captured = false
 		d.invalidate()
 		return 0
 
-	case micDlgWMMouseWheel:
+	case WM_MOUSEWHEEL:
 		if d.maxScroll() > 0 {
 			delta := int32(int16(uint16((wParam >> 16) & 0xffff)))
 			if delta > 0 {
@@ -1246,29 +978,29 @@ func micDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
-	case micDlgWMKeyDown, micDlgWMSysKeyDown:
+	case WM_KEYDOWN, WM_SYSKEYDOWN:
 		if d.handleKey(uintptr(wParam), lParam) {
 			return 0
 		}
 
-	case micDlgWMChar, micDlgWMSysChar:
+	case WM_CHAR, WM_SYSCHAR:
 		return 0
 
-	case micDlgWMClose:
+	case WM_CLOSE:
 		procDestroyWindow.Call(hwnd)
 		return 0
 
-	case micDlgWMTimer:
+	case WM_TIMER:
 		if wParam == micDlgTimerID {
 			if d.closeTimerOn {
-				procMicDlgKillTimer.Call(hwnd, micDlgTimerID)
+				procKillTimer.Call(hwnd, micDlgTimerID)
 				d.closeTimerOn = false
 			}
 			procDestroyWindow.Call(hwnd)
 		}
 		return 0
 
-	case micDlgWMDPICHanged:
+	case WM_DPICHANGED:
 		dpi := int(wParam & 0xffff)
 		if dpi >= 96 {
 			d.dpi = dpi
@@ -1279,7 +1011,7 @@ func micDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			d.createPens()
 			d.applyWindowShape()
 			lay := d.layout()
-			work := micDlgWorkArea()
+			work := workAreaAtCursor()
 			x := work.Left + (work.Right-work.Left-lay.w)/2
 			y := work.Top + (work.Bottom-work.Top-lay.h)/2
 			if x < work.Left {
@@ -1292,13 +1024,13 @@ func micDlgWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				hwnd, 0,
 				uintptr(x), uintptr(y),
 				uintptr(lay.w), uintptr(lay.h),
-				uintptr(micDlgSWPNoZOrder|micDlgSWPNoAct),
+				uintptr(SWP_NOZORDER|SWP_NOACTIVATE),
 			)
 			d.invalidate()
 		}
 		return 0
 
-	case micDlgWMDestroy:
+	case WM_DESTROY:
 		d.cleanup()
 		if activeMicDialog == d {
 			activeMicDialog = nil

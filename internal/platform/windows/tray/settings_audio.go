@@ -33,19 +33,19 @@ type subtitleAudioState struct {
 type settingsAudioLayout struct {
 	w, h       int32
 	pad        int32
-	backBtn    settingsRECT
-	title      settingsRECT
-	closeBtn   settingsRECT
-	heading    settingsRECT
-	current    settingsRECT
-	switchRow  settingsRECT
-	switchBox  settingsRECT
-	refreshBtn settingsRECT
+	backBtn    RECT
+	title      RECT
+	closeBtn   RECT
+	heading    RECT
+	current    RECT
+	switchRow  RECT
+	switchBox  RECT
+	refreshBtn RECT
 	listTop    int32
 	rowH       int32
 	rowGap     int32
-	info       settingsRECT
-	hint       settingsRECT
+	info       RECT
+	hint       RECT
 }
 
 func dictationMicDisplayName() string {
@@ -81,7 +81,7 @@ func (s *settingsState) audioLayout() settingsAudioLayout {
 	pad := s.scale(24)
 	closeSize := s.scale(32)
 	closeTop := s.scale(12)
-	closeBtn := settingsRECT{
+	closeBtn := RECT{
 		Left:   w - s.scale(22) - closeSize,
 		Top:    closeTop,
 		Right:  w - s.scale(22),
@@ -90,36 +90,36 @@ func (s *settingsState) audioLayout() settingsAudioLayout {
 	backW := s.scale(70)
 	backH := s.scale(32)
 	backTop := s.scale(12)
-	backBtn := settingsRECT{Left: pad, Top: backTop, Right: pad + backW, Bottom: backTop + backH}
-	title := settingsRECT{
+	backBtn := RECT{Left: pad, Top: backTop, Right: pad + backW, Bottom: backTop + backH}
+	title := RECT{
 		Left:   backBtn.Right + s.scale(10),
 		Top:    s.scale(14),
 		Right:  closeBtn.Left - s.scale(8),
 		Bottom: s.scale(44),
 	}
-	heading := settingsRECT{Left: pad, Top: s.scale(60), Right: w - pad, Bottom: s.scale(80)}
-	current := settingsRECT{Left: pad, Top: s.scale(82), Right: w - pad, Bottom: s.scale(102)}
+	heading := RECT{Left: pad, Top: s.scale(60), Right: w - pad, Bottom: s.scale(80)}
+	current := RECT{Left: pad, Top: s.scale(82), Right: w - pad, Bottom: s.scale(102)}
 	rowH := s.scale(40)
 	rowGap := s.scale(6)
 	listTop := s.scale(112)
-	var switchRow, switchBox, refreshBtn settingsRECT
+	var switchRow, switchBox, refreshBtn RECT
 	if s.page == settingsPageSubtitleAudio {
-		switchRow = settingsRECT{Left: pad, Top: s.scale(106), Right: w - pad, Bottom: s.scale(144)}
+		switchRow = RECT{Left: pad, Top: s.scale(106), Right: w - pad, Bottom: s.scale(144)}
 		toggleH := s.scale(24)
 		toggleW := s.scale(44)
 		toggleTop := switchRow.Top + (switchRow.Bottom-switchRow.Top-toggleH)/2
-		switchBox = settingsRECT{Left: switchRow.Right - s.scale(14) - toggleW, Top: toggleTop, Right: switchRow.Right - s.scale(14), Bottom: toggleTop + toggleH}
+		switchBox = RECT{Left: switchRow.Right - s.scale(14) - toggleW, Top: toggleTop, Right: switchRow.Right - s.scale(14), Bottom: toggleTop + toggleH}
 		refreshW := s.scale(56)
 		refreshGap := s.scale(10)
-		refreshBtn = settingsRECT{Left: switchBox.Left - refreshGap - refreshW, Top: toggleTop, Right: switchBox.Left - refreshGap, Bottom: toggleTop + toggleH}
+		refreshBtn = RECT{Left: switchBox.Left - refreshGap - refreshW, Top: toggleTop, Right: switchBox.Left - refreshGap, Bottom: toggleTop + toggleH}
 		listTop = switchRow.Bottom + s.scale(8)
 	}
 	hintH := s.scale(18)
 	hintBottom := h - s.scale(16)
-	hint := settingsRECT{Left: pad, Top: hintBottom - hintH, Right: w - pad, Bottom: hintBottom}
+	hint := RECT{Left: pad, Top: hintBottom - hintH, Right: w - pad, Bottom: hintBottom}
 	infoH := s.scale(40)
 	infoBottom := hint.Top - s.scale(8)
-	info := settingsRECT{Left: pad, Top: infoBottom - infoH, Right: w - pad, Bottom: infoBottom}
+	info := RECT{Left: pad, Top: infoBottom - infoH, Right: w - pad, Bottom: infoBottom}
 	return settingsAudioLayout{
 		w:          w,
 		h:          h,
@@ -189,14 +189,14 @@ func (s *settingsState) ensureAudioSelectedVisible() {
 	s.clampAudioScroll()
 }
 
-func (s *settingsState) audioRowRect(lay settingsAudioLayout, idx int) (settingsRECT, bool) {
+func (s *settingsState) audioRowRect(lay settingsAudioLayout, idx int) (RECT, bool) {
 	vis := settingsAudioVisibleRows(len(s.audioItems))
 	slot := idx - s.audioScroll
 	if slot < 0 || slot >= vis {
-		return settingsRECT{}, false
+		return RECT{}, false
 	}
 	top := lay.listTop + int32(slot)*(lay.rowH+lay.rowGap)
-	return settingsRECT{
+	return RECT{
 		Left:   lay.pad,
 		Top:    top,
 		Right:  lay.w - lay.pad,
@@ -206,17 +206,17 @@ func (s *settingsState) audioRowRect(lay settingsAudioLayout, idx int) (settings
 
 func (s *settingsState) audioHitTest(x, y int32) int {
 	lay := s.audioLayout()
-	if settingsContains(lay.closeBtn, x, y) {
+	if rectContains(lay.closeBtn, x, y) {
 		return settingsHitClose
 	}
-	if settingsContains(lay.backBtn, x, y) {
+	if rectContains(lay.backBtn, x, y) {
 		return settingsHitBack
 	}
 	if s.page == settingsPageSubtitleAudio && s.subAudio.supported {
-		if s.subAudio.processOn && settingsContains(lay.refreshBtn, x, y) {
+		if s.subAudio.processOn && rectContains(lay.refreshBtn, x, y) {
 			return settingsHitSubAudioRefresh
 		}
-		if settingsContains(lay.switchRow, x, y) {
+		if rectContains(lay.switchRow, x, y) {
 			return settingsHitSubAudioSwitch
 		}
 	}
@@ -231,7 +231,7 @@ func (s *settingsState) audioHitTest(x, y int32) int {
 		end = n
 	}
 	for i := start; i < end; i++ {
-		if r, ok := s.audioRowRect(lay, i); ok && settingsContains(r, x, y) {
+		if r, ok := s.audioRowRect(lay, i); ok && rectContains(r, x, y) {
 			return settingsHitSubItemBase + i
 		}
 	}
@@ -258,7 +258,7 @@ func (s *settingsState) openAudioPage(page int) {
 	}
 	s.ensureAudioSelectedVisible()
 	if s.hwnd != 0 {
-		procSettingsSetFocus.Call(s.hwnd)
+		procSetFocus.Call(s.hwnd)
 	}
 	s.invalidate()
 }
@@ -550,28 +550,28 @@ func (s *settingsState) audioMoveSelection(vk uintptr) {
 		return
 	}
 	switch vk {
-	case settingsVKNavUp:
+	case VK_UP:
 		if s.audioSelected > 0 {
 			s.audioSelected--
 		} else {
 			s.audioSelected = n - 1
 		}
-	case settingsVKNavDown:
+	case VK_DOWN:
 		if s.audioSelected < n-1 {
 			s.audioSelected++
 		} else {
 			s.audioSelected = 0
 		}
-	case settingsVKNavHome:
+	case VK_HOME:
 		s.audioSelected = 0
-	case settingsVKNavEnd:
+	case VK_END:
 		s.audioSelected = n - 1
-	case settingsVKNavPrior:
+	case VK_PRIOR:
 		s.audioSelected -= settingsAudioVisibleRows(n)
 		if s.audioSelected < 0 {
 			s.audioSelected = 0
 		}
-	case settingsVKNavNext:
+	case VK_NEXT:
 		s.audioSelected += settingsAudioVisibleRows(n)
 		if s.audioSelected >= n {
 			s.audioSelected = n - 1
@@ -586,17 +586,17 @@ func (s *settingsState) audioMoveSelection(vk uintptr) {
 func (s *settingsState) handleAudioPageKey(vk uintptr, lParam uintptr) bool {
 	repeat := lParam&(1<<30) != 0
 	switch vk {
-	case settingsVKEscape:
+	case VK_ESCAPE:
 		if !repeat {
 			s.returnToMainPage("", settingsStatusNeutral)
 		}
 		return true
-	case settingsVKReturn:
+	case VK_RETURN:
 		if !repeat {
 			s.audioApplySelected()
 		}
 		return true
-	case settingsVKNavUp, settingsVKNavDown, settingsVKNavHome, settingsVKNavEnd, settingsVKNavPrior, settingsVKNavNext:
+	case VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT:
 		s.audioMoveSelection(vk)
 		return true
 	}
@@ -680,9 +680,9 @@ func (s *settingsState) applySubtitleAudioOption(idx int) {
 }
 
 func (s *settingsState) audioInfo() (string, uintptr) {
-	mutedColor := settingsRGB(154, 163, 186)
-	successColor := settingsRGB(61, 220, 151)
-	errorColor := settingsRGB(255, 107, 107)
+	mutedColor := rgb(154, 163, 186)
+	successColor := rgb(61, 220, 151)
+	errorColor := rgb(255, 107, 107)
 	if s.subStatus != "" {
 		switch s.subStatusLevel {
 		case settingsStatusSuccess:
@@ -723,7 +723,7 @@ func (s *settingsState) audioInfo() (string, uintptr) {
 	return "选择后立即生效，设置保存在注册表中，不写入文件。", mutedColor
 }
 
-func (s *settingsState) drawAudioRefreshButton(hdc uintptr, r settingsRECT, textColor uintptr) {
+func (s *settingsState) drawAudioRefreshButton(hdc uintptr, r RECT, textColor uintptr) {
 	if s.page != settingsPageSubtitleAudio || !s.subAudio.processOn || !s.subAudio.supported {
 		return
 	}
@@ -733,22 +733,22 @@ func (s *settingsState) drawAudioRefreshButton(hdc uintptr, r settingsRECT, text
 	if s.pressed == settingsHitSubAudioRefresh {
 		fill = s.brSurfacePressed
 		pen = s.penAccent
-		labelColor = settingsRGB(255, 255, 255)
+		labelColor = rgb(255, 255, 255)
 	} else if s.hover == settingsHitSubAudioRefresh {
 		fill = s.brSurfaceHover
 		pen = s.penAccent
 	}
-	settingsRoundRect(hdc, r, s.scale(7), fill, pen)
-	settingsDrawText(hdc, s.fontSmall, labelColor, "刷新", r,
-		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	roundRectGDI(hdc, r, s.scale(7), fill, pen)
+	drawTextGDI(hdc, s.fontSmall, labelColor, "刷新", r,
+		DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 }
 
 func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 	lay := s.audioLayout()
-	textColor := settingsRGB(238, 240, 247)
-	mutedColor := settingsRGB(154, 163, 186)
-	sectionColor := settingsRGB(176, 184, 205)
-	accentText := settingsRGB(180, 166, 255)
+	textColor := rgb(238, 240, 247)
+	mutedColor := rgb(154, 163, 186)
+	sectionColor := rgb(176, 184, 205)
+	accentText := rgb(180, 166, 255)
 
 	// Back button
 	backFill := s.brSurface
@@ -763,9 +763,9 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 		backPen = s.penAccent
 		backText = accentText
 	}
-	settingsRoundRect(hdc, lay.backBtn, s.scale(8), backFill, backPen)
-	settingsDrawText(hdc, s.fontBody, backText, "‹ 返回", lay.backBtn,
-		settingsDTCenter|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	roundRectGDI(hdc, lay.backBtn, s.scale(8), backFill, backPen)
+	drawTextGDI(hdc, s.fontBody, backText, "‹ 返回", lay.backBtn,
+		DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 
 	title := "听写麦克风"
 	heading := "选择听写麦克风"
@@ -773,12 +773,12 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 		title = "字幕输入"
 		heading = "选择字幕输入源"
 	}
-	settingsDrawText(hdc, s.fontTitle, textColor, title, lay.title,
-		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	drawTextGDI(hdc, s.fontTitle, textColor, title, lay.title,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 	s.drawCloseButton(hdc, lay.closeBtn, mutedColor)
 
-	settingsDrawText(hdc, s.fontBodyBold, sectionColor, heading, lay.heading,
-		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+	drawTextGDI(hdc, s.fontBodyBold, sectionColor, heading, lay.heading,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 	curName := s.audioCurrentName
 	if curName == "" {
 		if s.page == settingsPageDictMic {
@@ -787,8 +787,8 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 			curName = "系统声音（默认）"
 		}
 	}
-	settingsDrawText(hdc, s.fontSmall, mutedColor, "当前："+curName, lay.current,
-		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	drawTextGDI(hdc, s.fontSmall, mutedColor, "当前："+curName, lay.current,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 
 	// 指定程序声音开关行（仅字幕输入子页）
 	if s.page == settingsPageSubtitleAudio {
@@ -800,7 +800,7 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 				rowFill = s.brSurfaceHover
 			}
 		}
-		settingsRoundRect(hdc, lay.switchRow, s.scale(10), rowFill, rowPen)
+		roundRectGDI(hdc, lay.switchRow, s.scale(10), rowFill, rowPen)
 		switchLabelColor := textColor
 		if !s.subAudio.supported {
 			switchLabelColor = mutedColor
@@ -809,9 +809,9 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 		if s.subAudio.processOn && s.subAudio.supported {
 			labelRight = lay.refreshBtn.Left - s.scale(8)
 		}
-		labelRect := settingsRECT{Left: lay.switchRow.Left + s.scale(14), Top: lay.switchRow.Top, Right: labelRight, Bottom: lay.switchRow.Bottom}
-		settingsDrawText(hdc, s.fontBody, switchLabelColor, "采集指定程序声音", labelRect,
-			settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTNoPrefix)
+		labelRect := RECT{Left: lay.switchRow.Left + s.scale(14), Top: lay.switchRow.Top, Right: labelRight, Bottom: lay.switchRow.Bottom}
+		drawTextGDI(hdc, s.fontBody, switchLabelColor, "采集指定程序声音", labelRect,
+			DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX)
 		on := s.subAudio.processOn && s.subAudio.supported
 		s.drawToggle(hdc, lay.switchBox, on, settingsHitSubAudioSwitch)
 		if s.subAudio.processOn && s.subAudio.supported {
@@ -848,21 +848,21 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 			fill = s.brSurfaceHover
 			pen = s.penAccent
 		}
-		settingsRoundRect(hdc, r, s.scale(10), fill, pen)
+		roundRectGDI(hdc, r, s.scale(10), fill, pen)
 
 		it := s.audioItems[idx]
 		rowTextColor := textColor
 		if it.placeholder {
 			rowTextColor = mutedColor
 		}
-		labelRect := settingsRECT{
+		labelRect := RECT{
 			Left:   r.Left + s.scale(14),
 			Top:    r.Top,
 			Right:  r.Right - s.scale(34),
 			Bottom: r.Bottom,
 		}
-		settingsDrawText(hdc, s.fontBody, rowTextColor, it.label, labelRect,
-			settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+		drawTextGDI(hdc, s.fontBody, rowTextColor, it.label, labelRect,
+			DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 		if idx == s.audioCurrentIdx {
 			dot := s.scale(8)
 			if dot < 4 {
@@ -870,7 +870,7 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 			}
 			cx := r.Right - s.scale(20)
 			cy := (r.Top + r.Bottom) / 2
-			settingsFillEllipseBrush(hdc, cx, cy, dot, s.brAccent, s.nullPen)
+			fillEllipseBrush(hdc, cx, cy, dot, dot, s.brAccent, s.nullPen)
 		}
 	}
 
@@ -883,9 +883,9 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 		trackX := w - lay.pad + s.scale(6)
 		trackTop := lay.listTop
 		totalH := int32(settingsAudioMaxRows)*lay.rowH + int32(settingsAudioMaxRows-1)*lay.rowGap
-		track := settingsRECT{Left: trackX, Top: trackTop, Right: trackX + trackW, Bottom: trackTop + totalH}
+		track := RECT{Left: trackX, Top: trackTop, Right: trackX + trackW, Bottom: trackTop + totalH}
 		trackRadius := trackW / 2
-		settingsRoundRect(hdc, track, trackRadius, s.brDivider, s.nullPen)
+		roundRectGDI(hdc, track, trackRadius, s.brDivider, s.nullPen)
 		thumbH := totalH * int32(vis) / int32(n)
 		minH := s.scale(24)
 		if thumbH < minH {
@@ -906,14 +906,14 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 		if travel > 0 {
 			thumbTop += travel * int32(scroll) / int32(maxScroll)
 		}
-		thumb := settingsRECT{Left: trackX, Top: thumbTop, Right: trackX + trackW, Bottom: thumbTop + thumbH}
-		settingsRoundRect(hdc, thumb, trackRadius, s.brScrollThumb, s.nullPen)
+		thumb := RECT{Left: trackX, Top: thumbTop, Right: trackX + trackW, Bottom: thumbTop + thumbH}
+		roundRectGDI(hdc, thumb, trackRadius, s.brScrollThumb, s.nullPen)
 	}
 
 	// Info / status line
 	infoText, infoColor := s.audioInfo()
-	settingsDrawText(hdc, s.fontBody, infoColor, infoText, lay.info,
-		settingsDTLeft|settingsDTWordBreak|settingsDTNoPrefix)
+	drawTextGDI(hdc, s.fontBody, infoColor, infoText, lay.info,
+		DT_LEFT|DT_WORDBREAK|DT_NOPREFIX)
 
 	// Footer hint
 	hintText := "↑↓ 选择 · Enter 保存 · Esc 返回 · 点击选项直接保存"
@@ -923,6 +923,6 @@ func (s *settingsState) paintAudioPageContent(hdc uintptr, w, h int32) {
 	if settingsAudioMaxScroll(n) > 0 {
 		hintText = "滚轮/PageUp/PageDown 翻页 · " + hintText
 	}
-	settingsDrawText(hdc, s.fontSmall, mutedColor, hintText, lay.hint,
-		settingsDTLeft|settingsDTSingleLine|settingsDTVCenter|settingsDTEndEllipsis|settingsDTNoPrefix)
+	drawTextGDI(hdc, s.fontSmall, mutedColor, hintText, lay.hint,
+		DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX)
 }

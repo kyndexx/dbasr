@@ -30,6 +30,52 @@ func configureRegisterTest(t *testing.T, endpoints []string, attemptTimeout, tot
 	})
 }
 
+func TestNormalizeCredentialsAndToken(t *testing.T) {
+	if got := NormalizeToken(""); got != ASRAppKey {
+		t.Fatalf("NormalizeToken(\"\") = %q, want %q", got, ASRAppKey)
+	}
+	if got := NormalizeToken("wrong-key"); got != ASRAppKey {
+		t.Fatalf("NormalizeToken(wrong) = %q, want %q", got, ASRAppKey)
+	}
+	if got := NormalizeToken(ASRAppKey); got != ASRAppKey {
+		t.Fatalf("NormalizeToken(ASRAppKey) = %q", got)
+	}
+
+	NormalizeCredentials(nil)
+	var nilCreds *DeviceCredentials
+	NormalizeCredentials(nilCreds)
+
+	creds := &DeviceCredentials{
+		DeviceID:   "dev",
+		InstallID:  "inst",
+		CDID:       "cdid",
+		OpenUDID:   "open",
+		ClientUDID: "client",
+		Token:      "",
+	}
+	NormalizeCredentials(creds)
+	if creds.Token != ASRAppKey || creds.DeviceID != "dev" || creds.InstallID != "inst" ||
+		creds.CDID != "cdid" || creds.OpenUDID != "open" || creds.ClientUDID != "client" {
+		t.Fatalf("empty token normalized credentials = %+v", creds)
+	}
+	creds.Token = "legacy-app-key"
+	NormalizeCredentials(creds)
+	if creds.Token != ASRAppKey {
+		t.Fatalf("wrong token normalized = %q, want %q", creds.Token, ASRAppKey)
+	}
+
+	if err := (&DeviceCredentials{}).GetToken(); err == nil {
+		t.Fatal("GetToken with empty DeviceID should fail")
+	}
+	valid := &DeviceCredentials{DeviceID: "dev", Token: "legacy-app-key"}
+	if err := valid.GetToken(); err != nil {
+		t.Fatalf("GetToken: %v", err)
+	}
+	if valid.Token != ASRAppKey {
+		t.Fatalf("GetToken token = %q, want %q", valid.Token, ASRAppKey)
+	}
+}
+
 func TestRegisterPrimarySuccess(t *testing.T) {
 	var fallbackCalls atomic.Int32
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

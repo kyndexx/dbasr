@@ -131,13 +131,7 @@ type floatingBallRuntime struct {
 	lastAnimTick time.Time
 	warned       bool
 
-	dc     uintptr
-	bmp    uintptr
-	oldBmp uintptr
-	bits   unsafe.Pointer
-	dcW    int32
-	dcH    int32
-	pix    []byte
+	surface layeredSurface
 }
 
 // —— 配置 ——
@@ -234,7 +228,7 @@ func (a *App) postFloatingBallSync() {
 
 func floatingBallMonitorInfo(mon uintptr, fallbackDPI int) (RECT, int) {
 	var work RECT
-	dpi := normalizeFloatingBallDPI(fallbackDPI)
+	dpi := normalizeDPI(fallbackDPI)
 	if mon != 0 {
 		var mi MONITORINFO
 		mi.CbSize = uint32(unsafe.Sizeof(mi))
@@ -249,7 +243,7 @@ func floatingBallMonitorInfo(mon uintptr, fallbackDPI int) (RECT, int) {
 				uintptr(unsafe.Pointer(&dy)),
 			)
 			if int32(r) == 0 && dx >= 96 {
-				dpi = normalizeFloatingBallDPI(int(dx))
+				dpi = normalizeDPI(int(dx))
 			}
 		}
 	}
@@ -342,7 +336,7 @@ func (a *App) cleanupFloatingBallUI() {
 	if a.ballHwnd != 0 {
 		procShowWindow.Call(a.ballHwnd, SW_HIDE)
 	}
-	a.releaseFloatingBallSurface()
+	a.ball.surface.release()
 	if a.ballHwnd != 0 {
 		hwnd := a.ballHwnd
 		a.ballHwnd = 0
@@ -371,69 +365,6 @@ func (a *App) hideFloatingBallUI() {
 	rt.shown = false
 }
 
-func (a *App) releaseFloatingBallSurface() {
-	rt := &a.ball
-	if rt.dc != 0 {
-		if rt.oldBmp != 0 {
-			procSelectObject.Call(rt.dc, rt.oldBmp)
-			rt.oldBmp = 0
-		}
-		if rt.bmp != 0 {
-			procDeleteObject.Call(rt.bmp)
-			rt.bmp = 0
-		}
-		procDeleteDC.Call(rt.dc)
-		rt.dc = 0
-	} else if rt.bmp != 0 {
-		procDeleteObject.Call(rt.bmp)
-		rt.bmp = 0
-	}
-	rt.bits = nil
-	rt.dcW = 0
-	rt.dcH = 0
-	rt.pix = nil
-}
-
-func (a *App) ensureFloatingBallSurface(w, h int32) bool {
-	if w <= 0 || h <= 0 {
-		return false
-	}
-	rt := &a.ball
-	if rt.dc != 0 && rt.bmp != 0 && rt.bits != nil && rt.dcW == w && rt.dcH == h {
-		return true
-	}
-	a.releaseFloatingBallSurface()
-	dc, _, _ := procCreateCompatibleDC.Call(0)
-	if dc == 0 {
-		return false
-	}
-	var bmi BITMAPINFO
-	bmi.Header.BiSize = uint32(unsafe.Sizeof(BITMAPINFOHEADER{}))
-	bmi.Header.BiWidth = w
-	bmi.Header.BiHeight = -h
-	bmi.Header.BiPlanes = 1
-	bmi.Header.BiBitCount = 32
-	bmi.Header.BiCompression = BI_RGB
-	var bits unsafe.Pointer
-	bmp, _, _ := procCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	if bmp == 0 || bits == nil {
-		if bmp != 0 {
-			procDeleteObject.Call(bmp)
-		}
-		procDeleteDC.Call(dc)
-		return false
-	}
-	old, _, _ := procSelectObject.Call(dc, bmp)
-	rt.dc = dc
-	rt.bmp = bmp
-	rt.oldBmp = old
-	rt.bits = bits
-	rt.dcW = w
-	rt.dcH = h
-	rt.pix = make([]byte, int(w)*int(h)*4)
-	return true
-}
-
 func (a *App) renderFloatingBall() {
 	if a.ballHwnd == 0 {
 		return
@@ -442,46 +373,17 @@ func (a *App) renderFloatingBall() {
 	lay := floatingBallLayoutFor(rt.dpi)
 	w, h := lay.size, lay.size
 	rt.w, rt.h = w, h
-	if !a.ensureFloatingBallSurface(w, h) {
+	if !rt.surface.ensure(w, h) {
 		return
 	}
-	need := int(w) * int(h) * 4
-	if len(rt.pix) != need {
-		rt.pix = make([]byte, need)
-	}
-	if err := compositeFloatingBall(rt.pix, lay, rt.visualState, rt.hovered, rt.pressed, rt.dragging, rt.levelSmooth, rt.phase); err != nil {
+	if err := compositeFloatingBall(rt.surface.pix, lay, rt.visualState, rt.hovered, rt.pressed, rt.dragging, rt.levelSmooth, rt.phase); err != nil {
 		log.Printf("[BALL] composite failed: %v", err)
 		return
 	}
-	dst := unsafe.Slice((*byte)(rt.bits), need)
-	copy(dst, rt.pix)
+	rt.surface.blit()
 
-	hdcScreen, _, _ := procGetDC.Call(0)
-	if hdcScreen == 0 {
-		return
-	}
-	defer procReleaseDC.Call(0, hdcScreen)
-	size := SIZE{Cx: w, Cy: h}
-	srcPt := POINT{X: 0, Y: 0}
-	dstPt := POINT{X: rt.x, Y: rt.y}
-	blend := BLENDFUNCTION{
-		BlendOp:             AC_SRC_OVER,
-		BlendFlags:          0,
-		SourceConstantAlpha: 255,
-		AlphaFormat:         AC_SRC_ALPHA,
-	}
-	r, _, callErr := procUpdateLayeredWindow.Call(
-		a.ballHwnd,
-		hdcScreen,
-		uintptr(unsafe.Pointer(&dstPt)),
-		uintptr(unsafe.Pointer(&size)),
-		rt.dc,
-		uintptr(unsafe.Pointer(&srcPt)),
-		0,
-		uintptr(unsafe.Pointer(&blend)),
-		ULW_ALPHA,
-	)
-	if r == 0 && !rt.warned {
+	attempted, ok, callErr := rt.surface.upload(a.ballHwnd, rt.x, rt.y, 255, 0)
+	if attempted && !ok && !rt.warned {
 		rt.warned = true
 		log.Printf("[BALL] UpdateLayeredWindow failed: %v", callErr)
 	}
@@ -527,7 +429,7 @@ func (a *App) syncFloatingBallUI() {
 		rt.dragging = false
 		rt.phase = 0
 		rt.levelSmooth = 0
-		a.releaseFloatingBallSurface()
+		rt.surface.release()
 		a.renderFloatingBall()
 		procShowWindow.Call(a.ballHwnd, SW_SHOWNOACTIVATE)
 		procSetWindowPos.Call(
@@ -617,12 +519,6 @@ func (a *App) handleFloatingBallClick() {
 	}
 }
 
-func floatingBallClientPoint(lParam uintptr) (int32, int32) {
-	x := int32(int16(uint16(lParam & 0xffff)))
-	y := int32(int16(uint16((lParam >> 16) & 0xffff)))
-	return x, y
-}
-
 func (a *App) setFloatingBallCursor(id uintptr) {
 	cur, _, _ := procLoadCursorW.Call(0, id)
 	if cur != 0 {
@@ -680,7 +576,7 @@ func (a *App) handleFloatingBallDPI(dpi int) {
 	if !rt.shown {
 		rt.dpi = newLay.dpi
 		rt.w, rt.h = newLay.size, newLay.size
-		a.releaseFloatingBallSurface()
+		rt.surface.release()
 		return
 	}
 	cx := rt.x + rt.w/2
@@ -700,7 +596,7 @@ func (a *App) handleFloatingBallDPI(dpi int) {
 	rt.dpi = newLay.dpi
 	rt.w, rt.h = newLay.size, newLay.size
 	rt.x, rt.y = nx, ny
-	a.releaseFloatingBallSurface()
+	rt.surface.release()
 	a.renderFloatingBall()
 	procSetWindowPos.Call(
 		a.ballHwnd, HWND_TOPMOST,
@@ -726,7 +622,7 @@ func (a *App) handleFloatingBallDisplayChange() {
 	rt.w, rt.h = lay.size, lay.size
 	rt.x, rt.y = nx, ny
 	if sizeChanged {
-		a.releaseFloatingBallSurface()
+		rt.surface.release()
 	}
 	a.renderFloatingBall()
 	procSetWindowPos.Call(
@@ -753,7 +649,7 @@ func (a *App) floatingBallWndProc(hwnd uintptr, msg uint32, wParam, lParam uintp
 			return 1
 		}
 	case WM_MOUSEMOVE:
-		x, y := floatingBallClientPoint(lParam)
+		x, y := pointFromLParam(lParam)
 		if rt.capturing {
 			var pt POINT
 			procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -809,7 +705,7 @@ func (a *App) floatingBallWndProc(hwnd uintptr, msg uint32, wParam, lParam uintp
 		}
 		return 0
 	case WM_LBUTTONDOWN:
-		x, y := floatingBallClientPoint(lParam)
+		x, y := pointFromLParam(lParam)
 		if !floatingBallHitTest(x, y, lay) {
 			return 0
 		}
@@ -828,7 +724,7 @@ func (a *App) floatingBallWndProc(hwnd uintptr, msg uint32, wParam, lParam uintp
 		}
 		return 0
 	case WM_LBUTTONUP:
-		x, y := floatingBallClientPoint(lParam)
+		x, y := pointFromLParam(lParam)
 		inside := floatingBallHitTest(x, y, lay)
 		wasPressed := rt.pressed
 		wasDragging := rt.dragging
@@ -913,7 +809,7 @@ func (a *App) floatingBallWndProc(hwnd uintptr, msg uint32, wParam, lParam uintp
 		rt.hovered = false
 		rt.tracking = false
 		rt.shown = false
-		a.releaseFloatingBallSurface()
+		rt.surface.release()
 		if a.ballHwnd == hwnd {
 			a.ballHwnd = 0
 		}

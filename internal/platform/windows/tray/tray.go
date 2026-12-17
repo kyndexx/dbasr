@@ -51,7 +51,6 @@ var (
 	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
 	procGetForegroundWindow      = user32.NewProc("GetForegroundWindow")
 	procSendInput                = user32.NewProc("SendInput")
-	procKeybd_event              = user32.NewProc("keybd_event")
 	procGetAsyncKeyState         = user32.NewProc("GetAsyncKeyState")
 	procMapVirtualKeyW           = user32.NewProc("MapVirtualKeyW")
 	procCreatePopupMenu          = user32.NewProc("CreatePopupMenu")
@@ -75,7 +74,6 @@ var (
 	procSetProcessDPIAware       = user32.NewProc("SetProcessDPIAware")
 	procGetDC                    = user32.NewProc("GetDC")
 	procReleaseDC                = user32.NewProc("ReleaseDC")
-	procSetLayeredWindowAttr     = user32.NewProc("SetLayeredWindowAttributes")
 	procUpdateLayeredWindow      = user32.NewProc("UpdateLayeredWindow")
 	procSetTimer                 = user32.NewProc("SetTimer")
 	procKillTimer                = user32.NewProc("KillTimer")
@@ -119,9 +117,6 @@ var (
 	procGetStockObject      = gdi32.NewProc("GetStockObject")
 	procEllipse             = gdi32.NewProc("Ellipse")
 	procCreateRoundRectRgn  = gdi32.NewProc("CreateRoundRectRgn")
-	procSaveDC              = gdi32.NewProc("SaveDC")
-	procRestoreDC           = gdi32.NewProc("RestoreDC")
-	procIntersectClipRect   = gdi32.NewProc("IntersectClipRect")
 
 	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 )
@@ -223,13 +218,11 @@ const (
 	timerIDAnim = 1
 	animTimerMs = 33
 
-	ULW_ALPHA                       = 0x00000002
-	AC_SRC_OVER                     = 0x00
-	AC_SRC_ALPHA                    = 0x01
-	DIB_RGB_COLORS                  = 0
-	BI_RGB                          = 0
-	WCA_ACCENT_POLICY               = 19
-	ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
+	ULW_ALPHA      = 0x00000002
+	AC_SRC_OVER    = 0x00
+	AC_SRC_ALPHA   = 0x01
+	DIB_RGB_COLORS = 0
+	BI_RGB         = 0
 
 	DWMWA_WINDOW_CORNER_PREFERENCE = 33
 	DWMWCP_ROUND                   = 2
@@ -403,12 +396,11 @@ type App struct {
 	ballHwnd uintptr
 	ball     floatingBallRuntime
 
-	// 仅 UI 线程访问：字幕窗拖动与快捷键状态
-	dragActive               bool
-	dragStartCursor          POINT
-	dragStartX               int32
-	dragStartY               int32
-	subtitleHotkeyRegistered bool
+	// 仅 UI 线程访问：字幕窗拖动状态
+	dragActive      bool
+	dragStartCursor POINT
+	dragStartX      int32
+	dragStartY      int32
 
 	// 字体与绘制资源（仅 UI 线程访问）
 	hwndFont       uintptr
@@ -419,13 +411,7 @@ type App struct {
 	hwndTimeFont   uintptr
 	hwndBtnFont    uintptr
 	measureDC      uintptr
-	layerDC        uintptr
-	layerBmp       uintptr
-	layerOldBmp    uintptr
-	layerBits      unsafe.Pointer
-	layerDCW       int32
-	layerDCH       int32
-	layerPix       []byte
+	layer          layeredSurface
 	updateWarned   bool
 
 	// 布局与文字测量缓存（仅 UI 线程访问）
@@ -437,30 +423,23 @@ type App struct {
 	mainMaskSub      bool
 	mainMask         *textMask
 	mainShadow       *textMask
-	smallMasks       map[string]*cachedMask
+	smallMasks       map[smallMaskKey]*cachedMask
 
 	// 悬浮窗动画/滚动/计时状态（仅 UI 线程访问）
-	overVisible        bool
-	overLevel          OverlayLevel
-	animTimerOn        bool
-	lastAnimTick       time.Time
-	animPhase          float64
-	levelSmooth        float64
-	barLevels          [5]float64
-	scrollText         string
-	scrollTextW        int32
-	scrollViewH        int32
-	scrollTextDpi      int
-	scrollContentH     int32
-	scrollMetricsValid bool
-	scrollCur          float64
-	scrollTarget       float64
-	cardHCur           float64
-	cardHTarget        float64
-	recTiming          bool
-	recStart           time.Time
-	recEnd             time.Time
-	lastDurationSec    int
+	overVisible  bool
+	overLevel    OverlayLevel
+	animTimerOn  bool
+	lastAnimTick time.Time
+	animPhase    float64
+	levelSmooth  float64
+	barLevels    [5]float64
+	scrollCur    float64
+	scrollTarget float64
+	cardHCur     float64
+	cardHTarget  float64
+	recTiming    bool
+	recStart     time.Time
+	recEnd       time.Time
 
 	// 托盘图标（仅 UI 线程访问）
 	trayAdded bool
@@ -566,92 +545,6 @@ func ShowMessage(title, text string, isError bool) {
 
 // ---- Hotkey config ----
 
-func ParseHotkey(s string) (mod uintptr, vk uintptr, name string, err error) {
-	parts := strings.Split(s, "+")
-	if len(parts) < 2 {
-		return 0, 0, "", fmt.Errorf("invalid hotkey, expected Mod+Key (e.g. Alt+H)")
-	}
-	key := strings.ToUpper(strings.TrimSpace(parts[len(parts)-1]))
-	for _, p := range parts[:len(parts)-1] {
-		switch strings.ToUpper(strings.TrimSpace(p)) {
-		case "ALT":
-			mod |= MOD_ALT
-		case "CTRL", "CONTROL":
-			mod |= 2
-		case "SHIFT":
-			mod |= 4
-		case "WIN", "META":
-			mod |= 8
-		default:
-			return 0, 0, "", fmt.Errorf("unknown modifier: %s", p)
-		}
-	}
-	if len(key) == 1 && key >= "A" && key <= "Z" {
-		vk = uintptr(key[0])
-	} else if len(key) == 1 && key >= "0" && key <= "9" {
-		vk = uintptr(key[0])
-	} else {
-		switch key {
-		case "F1":
-			vk = 0x70
-		case "F2":
-			vk = 0x71
-		case "F3":
-			vk = 0x72
-		case "F4":
-			vk = 0x73
-		case "F5":
-			vk = 0x74
-		case "F6":
-			vk = 0x75
-		case "F7":
-			vk = 0x76
-		case "F8":
-			vk = 0x77
-		case "F9":
-			vk = 0x78
-		case "F10":
-			vk = 0x79
-		case "F11":
-			vk = 0x7A
-		case "F12":
-			vk = 0x7B
-		case "SPACE":
-			vk = 0x20
-		case "ENTER":
-			vk = 0x0D
-		case "TAB":
-			vk = 0x09
-		case "ESC", "ESCAPE":
-			vk = 0x1B
-		case "BACK":
-			vk = 0x08
-		case "DEL", "DELETE":
-			vk = 0x2E
-		case "HOME":
-			vk = 0x24
-		case "END":
-			vk = 0x23
-		case "PGUP":
-			vk = 0x21
-		case "PGDN":
-			vk = 0x22
-		case "LEFT":
-			vk = 0x25
-		case "RIGHT":
-			vk = 0x27
-		case "UP":
-			vk = 0x26
-		case "DOWN":
-			vk = 0x28
-		default:
-			return 0, 0, "", fmt.Errorf("unknown key: %s", key)
-		}
-	}
-	name = s
-	return
-}
-
 func LoadHotkeyConfig() {
 	// 默认值
 	hotkeyCfg.Key = "Alt+H"
@@ -713,7 +606,7 @@ func (a *App) scale(v int32) int32 {
 	if a.dpi <= 0 {
 		return v
 	}
-	return int32(float64(v)*float64(a.dpi)/96.0 + 0.5)
+	return scaleAtDPI(a.dpi, v)
 }
 
 func rgb(r, g, b byte) uintptr {
@@ -817,31 +710,25 @@ func (a *App) Run() error {
 }
 
 func (a *App) registerHotkeyWithFallback(hwnd uintptr) {
+	register := func(mod, vk uintptr) bool {
+		return registerHotKeyFn(hwnd, a.hotkeyID, mod, vk)
+	}
 	if hotkeyCfg.enabled {
-		r1, _, _ := procRegisterHotKey.Call(hwnd, uintptr(a.hotkeyID), hotkeyCfg.Mod, hotkeyCfg.Vk)
-		if r1 != 0 {
+		configured := []hotkeyCandidate{{mod: hotkeyCfg.Mod, vk: hotkeyCfg.Vk, name: hotkeyCfg.Key}}
+		if _, _, ok := registerFirstHotkeyCandidate(configured, register); ok {
 			log.Printf("[HOTKEY] %s ready", hotkeyCfg.Key)
 			return
 		}
 		log.Printf("[WARN] Hotkey %s failed, trying defaults", hotkeyCfg.Key)
 	}
 
-	for _, hk := range []struct {
-		mod, vk uintptr
-		name    string
-	}{
-		{MOD_ALT, 0x48, "Alt+H"},
-		{MOD_ALT | 4, 0x48, "Alt+Shift+H"},
-		{2 | MOD_ALT, 0x48, "Ctrl+Alt+H"},
-	} {
-		r1, _, _ := procRegisterHotKey.Call(hwnd, uintptr(a.hotkeyID), hk.mod, hk.vk)
-		if r1 != 0 {
-			hotkeyCfg.Key = hk.name
-			hotkeyCfg.Mod = hk.mod
-			hotkeyCfg.Vk = hk.vk
-			log.Printf("[HOTKEY] %s ready (fallback)", hk.name)
-			return
-		}
+	candidates := buildHotkeyCandidates(nil, dictationFallbackHotkeys, nil)
+	if _, hk, ok := registerFirstHotkeyCandidate(candidates, register); ok {
+		hotkeyCfg.Key = hk.name
+		hotkeyCfg.Mod = hk.mod
+		hotkeyCfg.Vk = hk.vk
+		log.Printf("[HOTKEY] %s ready (fallback)", hk.name)
+		return
 	}
 	log.Printf("[ERROR] Could not register any hotkey!")
 }
@@ -1364,32 +1251,6 @@ func openClipboardRetry() bool {
 	return false
 }
 
-func readClipboardText(hData uintptr) (string, bool) {
-	if hData == 0 {
-		return "", false
-	}
-	pData, _, _ := procGlobalLock.Call(hData)
-	if pData == 0 {
-		return "", false
-	}
-	defer procGlobalUnlock.Call(hData)
-	size, _, _ := procGlobalSize.Call(hData)
-	if size < 2 || size > 1<<20 {
-		return "", false
-	}
-	raw := unsafe.Slice((*byte)(unsafe.Pointer(pData)), int(size))
-	n := int(size) / 2
-	u := make([]uint16, 0, n)
-	for i := 0; i < n; i++ {
-		v := uint16(raw[i*2]) | uint16(raw[i*2+1])<<8
-		if v == 0 {
-			break
-		}
-		u = append(u, v)
-	}
-	return string(utf16.Decode(u)), true
-}
-
 const (
 	clipboardMaxFormatBytes = 32 << 20
 	clipboardMaxTotalBytes  = 64 << 20
@@ -1644,27 +1505,6 @@ func SendTextToTarget(text string, target uintptr) (InputResult, string) {
 	return InputNotInserted, InputFailPaste
 }
 
-func SendTextViaClipboard(text string) error {
-	if text == "" {
-		return nil
-	}
-	snap, err := readClipboardSnapshot()
-	if err != nil {
-		return err
-	}
-	if err := setClipboardText(text); err != nil {
-		return err
-	}
-	ourSeq, _, _ := procGetClipboardSeq.Call()
-	if err := pasteToForeground(); err != nil {
-		restoreClipboard(snap, ourSeq)
-		return err
-	}
-	time.Sleep(180 * time.Millisecond)
-	restoreClipboard(snap, ourSeq)
-	return nil
-}
-
 func waitModifiersReleased(maxWait time.Duration) {
 	deadline := time.Now().Add(maxWait)
 	for {
@@ -1698,20 +1538,6 @@ func pasteToTarget(target uintptr) error {
 		return fmt.Errorf("无法向目标窗口发送键盘输入（可能为管理员权限窗口）")
 	}
 	return fmt.Errorf("SendInput Ctrl+V failed: sent=%d err=%v", sent, lastErr)
-}
-
-func pasteToForeground() error {
-	target := GetForegroundWindow()
-	if target == 0 {
-		return fmt.Errorf("no foreground window")
-	}
-	if err := pasteToTarget(target); err != nil {
-		if errors.Is(err, errForegroundChanged) {
-			return fmt.Errorf("窗口已切换")
-		}
-		return err
-	}
-	return nil
 }
 
 func makeInputCtrlV() [4]INPUT {
@@ -1765,35 +1591,6 @@ func sendTextUnicodeToTarget(text string, target uintptr) error {
 			return fmt.Errorf("SendInput unicode failed: sent=%d err=%v", sent, err)
 		}
 		time.Sleep(time.Millisecond)
-	}
-	return nil
-}
-
-func SendTextViaUnicode(text string) error {
-	target := GetForegroundWindow()
-	if target == 0 {
-		return fmt.Errorf("no foreground window")
-	}
-	if err := sendTextUnicodeToTarget(text, target); err != nil {
-		if errors.Is(err, errForegroundChanged) {
-			return fmt.Errorf("窗口已切换")
-		}
-		return err
-	}
-	return nil
-}
-
-// SendText 保留兼容包装：向当前前台窗口投递并返回错误。
-func SendText(text string) error {
-	if text == "" {
-		return nil
-	}
-	res, reason := SendTextToTarget(text, GetForegroundWindow())
-	if res != InputInserted {
-		if reason == "" {
-			reason = InputFailPaste
-		}
-		return fmt.Errorf("send failed: %s", reason)
 	}
 	return nil
 }

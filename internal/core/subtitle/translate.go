@@ -689,6 +689,15 @@ func (t *Translation) markFailureLocked(key string, now time.Time) {
 	t.failures[key] = f
 }
 
+func (t *Translation) markPlanFailuresLocked(keys []string, active map[string]bool, now time.Time) {
+	for _, key := range keys {
+		if active[key] {
+			t.markFailureLocked(key, now)
+		}
+	}
+	t.pruneInactiveLocked()
+}
+
 // planLocked 计算当前活跃窗口内可立即发送的待翻译片段及下一次需要唤醒的等待时间。
 // 返回的 wait < 0 表示当前没有待翻译任务，只需等待新的 Update。
 func (t *Translation) planLocked(now time.Time) (translatePlan, time.Duration) {
@@ -824,23 +833,13 @@ func (t *Translation) execute(plan translatePlan) {
 	if err != nil {
 		// 轮换/重连触发的主动取消不算失败、不消耗重试次数，立即按最新目标重新调度。
 		if !internalCanceled {
-			for _, key := range plan.keys {
-				if active[key] {
-					t.markFailureLocked(key, now)
-				}
-			}
-			t.pruneInactiveLocked()
+			t.markPlanFailuresLocked(plan.keys, active, now)
 		}
 		t.mu.Unlock()
 		return
 	}
 	if len(results) != len(plan.keys) {
-		for _, key := range plan.keys {
-			if active[key] {
-				t.markFailureLocked(key, now)
-			}
-		}
-		t.pruneInactiveLocked()
+		t.markPlanFailuresLocked(plan.keys, active, now)
 		t.mu.Unlock()
 		return
 	}

@@ -10,7 +10,7 @@ import (
 )
 
 // 独立 Toast 通知窗口：拥有自己的 DPI、字体、文字 mask、分层表面与定时器。
-// 不读写主悬浮窗的 a.dpi、共享字体、smallMasks、layerDC/layerPix。
+// 不读写主悬浮窗的 a.dpi、共享字体、smallMasks 或图层表面。
 
 const (
 	toastWindowClass = "DoubaoIMEToast"
@@ -110,13 +110,7 @@ type toastRuntime struct {
 	animTimerOn bool
 	warned      bool
 
-	dc     uintptr
-	bmp    uintptr
-	oldBmp uintptr
-	bits   unsafe.Pointer
-	dcW    int32
-	dcH    int32
-	pix    []byte
+	surface layeredSurface
 }
 
 // —— 对外 API（任意 goroutine 可调用） ——
@@ -250,7 +244,7 @@ func (a *App) cleanupToast() {
 func (a *App) releaseToastRuntimeUI() {
 	a.stopToastTimers()
 	rt := &a.toast
-	a.releaseToastSurface()
+	rt.surface.release()
 	if rt.font != 0 {
 		procDeleteObject.Call(rt.font)
 		rt.font = 0
@@ -264,69 +258,6 @@ func (a *App) releaseToastRuntimeUI() {
 	rt.phaseStart = time.Time{}
 	rt.alpha = 0
 	rt.req = toastRequest{}
-}
-
-func (a *App) releaseToastSurface() {
-	rt := &a.toast
-	if rt.dc != 0 {
-		if rt.oldBmp != 0 {
-			procSelectObject.Call(rt.dc, rt.oldBmp)
-			rt.oldBmp = 0
-		}
-		if rt.bmp != 0 {
-			procDeleteObject.Call(rt.bmp)
-			rt.bmp = 0
-		}
-		procDeleteDC.Call(rt.dc)
-		rt.dc = 0
-	} else if rt.bmp != 0 {
-		procDeleteObject.Call(rt.bmp)
-		rt.bmp = 0
-	}
-	rt.bits = nil
-	rt.dcW = 0
-	rt.dcH = 0
-	rt.pix = nil
-}
-
-func (a *App) ensureToastSurface(w, h int32) bool {
-	if w <= 0 || h <= 0 {
-		return false
-	}
-	rt := &a.toast
-	if rt.dc != 0 && rt.bmp != 0 && rt.bits != nil && rt.dcW == w && rt.dcH == h {
-		return true
-	}
-	a.releaseToastSurface()
-	dc, _, _ := procCreateCompatibleDC.Call(0)
-	if dc == 0 {
-		return false
-	}
-	var bmi BITMAPINFO
-	bmi.Header.BiSize = uint32(unsafe.Sizeof(BITMAPINFOHEADER{}))
-	bmi.Header.BiWidth = w
-	bmi.Header.BiHeight = -h
-	bmi.Header.BiPlanes = 1
-	bmi.Header.BiBitCount = 32
-	bmi.Header.BiCompression = BI_RGB
-	var bits unsafe.Pointer
-	bmp, _, _ := procCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bmi)), DIB_RGB_COLORS, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	if bmp == 0 || bits == nil {
-		if bmp != 0 {
-			procDeleteObject.Call(bmp)
-		}
-		procDeleteDC.Call(dc)
-		return false
-	}
-	old, _, _ := procSelectObject.Call(dc, bmp)
-	rt.dc = dc
-	rt.bmp = bmp
-	rt.oldBmp = old
-	rt.bits = bits
-	rt.dcW = w
-	rt.dcH = h
-	rt.pix = make([]byte, int(w)*int(h)*4)
-	return true
 }
 
 func (a *App) clearToastMask() {
@@ -347,12 +278,12 @@ func (a *App) ensureToastFont() bool {
 		return true
 	}
 	face := utf16Ptr("Microsoft YaHei UI")
-	rt.font = createUIFont(-toastScale(rt.dpi, toastFontSizeLogical), 500, 134, face)
+	rt.font = createUIFont(-scaleDPI(rt.dpi, toastFontSizeLogical), 500, GB2312_CHARSET, face)
 	return rt.font != 0
 }
 
 func (a *App) toastSetDPI(dpi int) {
-	dpi = normalizeToastDPI(dpi)
+	dpi = normalizeDPI(dpi)
 	rt := &a.toast
 	if rt.font != 0 && rt.dpi == dpi {
 		return
@@ -362,7 +293,7 @@ func (a *App) toastSetDPI(dpi int) {
 		rt.font = 0
 	}
 	a.clearToastMask()
-	a.releaseToastSurface()
+	rt.surface.release()
 	rt.dpi = dpi
 	if !a.ensureToastFont() {
 		log.Printf("[TOAST] create font failed (dpi=%d)", dpi)
@@ -390,54 +321,28 @@ func (a *App) renderToastPixels() bool {
 		return false
 	}
 	lay := rt.lay
-	if !a.ensureToastSurface(lay.winW, lay.winH) {
+	if !rt.surface.ensure(lay.winW, lay.winH) {
 		return false
 	}
-	need := int(lay.winW) * int(lay.winH) * 4
-	if len(rt.pix) != need {
-		rt.pix = make([]byte, need)
-	}
 	mask, shadow := a.toastMaskFor(rt.req.text, lay)
-	if err := compositeToast(rt.pix, lay, rt.req.level, mask, shadow); err != nil {
+	if err := compositeToast(rt.surface.pix, lay, rt.req.level, mask, shadow); err != nil {
 		log.Printf("[TOAST] composite failed: %v", err)
 		return false
 	}
-	dst := unsafe.Slice((*byte)(rt.bits), need)
-	copy(dst, rt.pix)
+	rt.surface.blit()
 	return true
 }
 
 func (a *App) applyToastLayered(slideOffset int32, alpha byte) {
 	rt := &a.toast
-	if a.toastHwnd == 0 || rt.dc == 0 {
+	if a.toastHwnd == 0 || rt.surface.dc == 0 {
 		return
 	}
-	hdcScreen, _, _ := procGetDC.Call(0)
-	if hdcScreen == 0 {
+	attempted, ok, callErr := rt.surface.upload(a.toastHwnd, rt.x, rt.y, alpha, slideOffset)
+	if !attempted {
 		return
 	}
-	size := SIZE{Cx: rt.w, Cy: rt.h}
-	srcPt := POINT{X: 0, Y: 0}
-	dstPt := POINT{X: rt.x, Y: rt.y + slideOffset}
-	blend := BLENDFUNCTION{
-		BlendOp:             AC_SRC_OVER,
-		BlendFlags:          0,
-		SourceConstantAlpha: alpha,
-		AlphaFormat:         AC_SRC_ALPHA,
-	}
-	r, _, callErr := procUpdateLayeredWindow.Call(
-		a.toastHwnd,
-		hdcScreen,
-		uintptr(unsafe.Pointer(&dstPt)),
-		uintptr(unsafe.Pointer(&size)),
-		rt.dc,
-		uintptr(unsafe.Pointer(&srcPt)),
-		0,
-		uintptr(unsafe.Pointer(&blend)),
-		ULW_ALPHA,
-	)
-	procReleaseDC.Call(0, hdcScreen)
-	if r == 0 && !rt.warned {
+	if !ok && !rt.warned {
 		rt.warned = true
 		log.Printf("[TOAST] UpdateLayeredWindow failed: %v", callErr)
 	}
@@ -740,7 +645,7 @@ func (a *App) toastWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uin
 		a.toastMu.Lock()
 		a.toastReady = false
 		a.toastMu.Unlock()
-		a.releaseToastSurface()
+		a.toast.surface.release()
 		rt := &a.toast
 		if rt.font != 0 {
 			procDeleteObject.Call(rt.font)

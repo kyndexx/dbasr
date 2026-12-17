@@ -160,7 +160,6 @@ func (a *App) handleOverlayUpdate() {
 		a.recTiming = false
 		a.recStart = time.Time{}
 		a.recEnd = time.Time{}
-		a.lastDurationSec = -1
 		a.resetWaveform()
 	}
 	if st.Level != prevLevel {
@@ -169,7 +168,6 @@ func (a *App) handleOverlayUpdate() {
 			a.recTiming = false
 			a.recStart = time.Time{}
 			a.recEnd = time.Time{}
-			a.lastDurationSec = -1
 			if st.Level == OverlayRecording {
 				a.resetWaveform()
 			}
@@ -179,7 +177,6 @@ func (a *App) handleOverlayUpdate() {
 				a.recTiming = true
 				a.recStart = now
 				a.recEnd = time.Time{}
-				a.lastDurationSec = -1
 				a.resetWaveform()
 			case OverlayWorking:
 				if prevLevel == OverlayRecording && a.recTiming {
@@ -193,7 +190,6 @@ func (a *App) handleOverlayUpdate() {
 				a.recTiming = false
 				a.recStart = time.Time{}
 				a.recEnd = time.Time{}
-				a.lastDurationSec = -1
 			}
 		}
 		a.overLevel = st.Level
@@ -210,7 +206,6 @@ func (a *App) updateOverlayContent(st OverlayState, reset bool) {
 	body := subtitleDisplayText(st, lay)
 	targetH := lay.compactH
 	maxScroll := 0.0
-	var contentH int32
 	baseV := float64(2 * lay.padV)
 	if lay.subtitle {
 		baseV += float64(lay.headerH + lay.headerGap)
@@ -218,7 +213,7 @@ func (a *App) updateOverlayContent(st OverlayState, reset bool) {
 	if body != "" {
 		a.ensureMainMask(body, lay)
 		if a.mainMask != nil {
-			contentH = int32(a.mainMask.h)
+			contentH := int32(a.mainMask.h)
 			targetH = float64(contentH) + baseV
 			if targetH < lay.compactH {
 				targetH = lay.compactH
@@ -235,7 +230,6 @@ func (a *App) updateOverlayContent(st OverlayState, reset bool) {
 			}
 		}
 	}
-	a.scrollContentH = contentH
 	a.cardHTarget = targetH
 	if reset || a.cardHCur <= 0 {
 		a.cardHCur = targetH
@@ -277,11 +271,8 @@ func (a *App) resetOverlayRuntime() {
 	a.recTiming = false
 	a.recStart = time.Time{}
 	a.recEnd = time.Time{}
-	a.lastDurationSec = -1
 	a.scrollCur = 0
 	a.scrollTarget = 0
-	a.scrollContentH = 0
-	a.scrollMetricsValid = false
 	a.cardHCur = 0
 	a.cardHTarget = 0
 	a.levelSmooth = 0
@@ -522,8 +513,8 @@ func (a *App) applyOverlayDPI(dpi int) {
 	}
 	a.dpi = dpi
 	a.recreateFonts()
-	a.releaseFinishButtonSurface()
-	a.releaseLayerSurface()
+	a.finishBtn.surface.release()
+	a.layer.release()
 	a.overAnchor = ^uintptr(0)
 	a.overW = -1
 	a.overH = -1
@@ -558,7 +549,7 @@ func (a *App) cleanupUI() {
 		procDestroyWindow.Call(a.overHwnd)
 		a.overHwnd = 0
 	}
-	a.releaseLayerSurface()
+	a.layer.release()
 	a.deleteFonts()
 	if a.measureDC != 0 {
 		procDeleteDC.Call(a.measureDC)

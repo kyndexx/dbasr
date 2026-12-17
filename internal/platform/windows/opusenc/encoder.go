@@ -66,6 +66,9 @@ func NewEncoder(sampleRate, channels int, app Application) (*Encoder, error) {
 	)
 	runtime.KeepAlive(&errCode)
 	if ptr == 0 || errCode != OPUS_OK {
+		if ptr != 0 {
+			syscall.SyscallN(opusFns.encoderDestroy, ptr)
+		}
 		return nil, fmt.Errorf("opus_encoder_create failed: errCode=%d ptr=%d", errCode, ptr)
 	}
 	return &Encoder{ptr: ptr, out: make([]byte, maxEncodedBytes)}, nil

@@ -35,7 +35,7 @@ func TestSettingsMainLayoutAndAudioRows(t *testing.T) {
 			lay.doneBtn.Bottom < lay.h) {
 			t.Fatalf("dpi %d main layout overlap/order issue: %+v", dpi, lay)
 		}
-		if !settingsContains(lay.dictMicRow, (lay.dictMicRow.Left+lay.dictMicRow.Right)/2, (lay.dictMicRow.Top+lay.dictMicRow.Bottom)/2) {
+		if !rectContains(lay.dictMicRow, (lay.dictMicRow.Left+lay.dictMicRow.Right)/2, (lay.dictMicRow.Top+lay.dictMicRow.Bottom)/2) {
 			t.Fatalf("dpi %d dict mic row center not inside row", dpi)
 		}
 		if got := s.hitTest((lay.dictMicRow.Left+lay.dictMicRow.Right)/2, (lay.dictMicRow.Top+lay.dictMicRow.Bottom)/2); got != settingsHitDictMicRow {
@@ -82,19 +82,19 @@ func TestSettingsAudioSubpageLayoutAndNavigation(t *testing.T) {
 			t.Fatalf("dpi %d hitTest close = %d, want %d", dpi, got, settingsHitClose)
 		}
 
-		s.handleAudioPageKey(settingsVKNavHome, 0)
+		s.handleAudioPageKey(VK_HOME, 0)
 		if s.audioSelected != 0 || s.audioScroll != 0 {
 			t.Fatalf("dpi %d Home selected=%d scroll=%d", dpi, s.audioSelected, s.audioScroll)
 		}
-		s.handleAudioPageKey(settingsVKNavNext, 0)
+		s.handleAudioPageKey(VK_NEXT, 0)
 		if s.audioSelected != 10 {
 			t.Fatalf("dpi %d PageDown selected=%d, want 10", dpi, s.audioSelected)
 		}
-		s.handleAudioPageKey(settingsVKNavPrior, 0)
+		s.handleAudioPageKey(VK_PRIOR, 0)
 		if s.audioSelected != 0 {
 			t.Fatalf("dpi %d PageUp selected=%d, want 0", dpi, s.audioSelected)
 		}
-		s.handleAudioPageKey(settingsVKNavEnd, 0)
+		s.handleAudioPageKey(VK_END, 0)
 		if s.audioSelected != 14 || s.audioScroll != 5 {
 			t.Fatalf("dpi %d End selected=%d scroll=%d, want 14/5", dpi, s.audioSelected, s.audioScroll)
 		}
@@ -106,7 +106,7 @@ func TestSettingsAudioSubpageLayoutAndNavigation(t *testing.T) {
 		if s.audioScroll != 4 {
 			t.Fatalf("dpi %d wheel up scroll = %d, want 4", dpi, s.audioScroll)
 		}
-		s.handleAudioPageKey(settingsVKEscape, 0)
+		s.handleAudioPageKey(VK_ESCAPE, 0)
 		if s.page != settingsPageMain || len(s.audioItems) != 0 {
 			t.Fatalf("dpi %d Esc page=%d items=%d, want main/empty", dpi, s.page, len(s.audioItems))
 		}
@@ -177,7 +177,7 @@ func testUIChromeProgram() mic.AudioProcessInfo {
 	}
 }
 
-func rectCenter(r settingsRECT) (int32, int32) {
+func rectCenter(r RECT) (int32, int32) {
 	return (r.Left + r.Right) / 2, (r.Top + r.Bottom) / 2
 }
 
@@ -200,10 +200,10 @@ func TestSettingsSubtitleAudioProcessLayoutSwitchAndRefresh(t *testing.T) {
 		if !(lay.current.Bottom < lay.switchRow.Top && lay.switchRow.Bottom < lay.listTop) {
 			t.Fatalf("dpi %d switch row order issue: current=%+v switch=%+v listTop=%d", dpi, lay.current, lay.switchRow, lay.listTop)
 		}
-		if x, y := rectCenter(lay.switchBox); !settingsContains(lay.switchRow, x, y) {
+		if x, y := rectCenter(lay.switchBox); !rectContains(lay.switchRow, x, y) {
 			t.Fatalf("dpi %d switchBox not in switchRow", dpi)
 		}
-		if x, y := rectCenter(lay.refreshBtn); !settingsContains(lay.switchRow, x, y) {
+		if x, y := rectCenter(lay.refreshBtn); !rectContains(lay.switchRow, x, y) {
 			t.Fatalf("dpi %d refreshBtn not in switchRow", dpi)
 		}
 		if lay.refreshBtn.Right > lay.switchBox.Left {
@@ -233,7 +233,7 @@ func TestSettingsSubtitleAudioProcessLayoutSwitchAndRefresh(t *testing.T) {
 	// 听写麦克风子页不显示指定程序开关，列表起点保持原位置。
 	dict := &settingsState{dpi: 96, page: settingsPageDictMic, audioCurrentIdx: -1}
 	dlay := dict.audioLayout()
-	if dlay.switchRow != (settingsRECT{}) || dlay.listTop != 112 {
+	if dlay.switchRow != (RECT{}) || dlay.listTop != 112 {
 		t.Fatalf("dict mic layout changed: switch=%+v listTop=%d", dlay.switchRow, dlay.listTop)
 	}
 
@@ -346,7 +346,7 @@ func TestSubtitleAudioDialogProcessToggleAndRefresh(t *testing.T) {
 		if !(lay.curBox.Bottom < lay.switchRow.Top && lay.switchRow.Bottom < lay.listTop) {
 			t.Fatalf("dpi %d dialog layout overlap: curBox=%+v switch=%+v listTop=%d", dpi, lay.curBox, lay.switchRow, lay.listTop)
 		}
-		if lay.refreshBtn.Right > lay.switchBox.Left || !micDlgContains(lay.switchRow, (lay.switchBox.Left+lay.switchBox.Right)/2, (lay.switchBox.Top+lay.switchBox.Bottom)/2) {
+		if lay.refreshBtn.Right > lay.switchBox.Left || !rectContains(lay.switchRow, (lay.switchBox.Left+lay.switchBox.Right)/2, (lay.switchBox.Top+lay.switchBox.Bottom)/2) {
 			t.Fatalf("dpi %d switch/refresh geometry: %+v %+v", dpi, lay.switchBox, lay.refreshBtn)
 		}
 		if got := d.hitTest((lay.switchBox.Left+lay.switchBox.Right)/2, (lay.switchBox.Top+lay.switchBox.Bottom)/2); got != subAudioHitSwitch {
